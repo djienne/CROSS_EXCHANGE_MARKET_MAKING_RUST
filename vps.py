@@ -5,7 +5,8 @@
   python vps.py status    # services, memory, disk, runs/ and data sizes
   python vps.py logs [N] [MARKET]  # last N journal lines of a dry run (default 50, HYPE)
   python vps.py screener  # upload, build and (re)start the pair screener's collector
-  python vps.py pull [--dry-run]  # copy closed data files home, verify, prune the VPS's old ones;
+  python vps.py pull [--dry-run]  # copy closed data files home, verify, prune the VPS's old ones
+                                  # and the oldest local ones past LOCAL_CAP_BYTES;
                                   # copy the VPS's runs/ (live and dry runs) to LIGHTER_ASTER_BOT/runs/tokyo/
   python vps.py live creds|start|stop|logs|status  # the live bot, its own unit apart from the dry runs
 
@@ -49,6 +50,9 @@ RECORDER = "xemm-recorder"
 FLOOR_MB = 4096
 # A VPS file is deleted only once pulled, verified and older than this (the screener's gate reads 72 h).
 KEEP_DAYS = 7
+# The local copies (both PULLS together) are capped here; the oldest go first (user 2026-11-30:
+# ~0.5 GB/day had no local limit). 20 GB holds ~5 weeks at that rate.
+LOCAL_CAP_BYTES = 20e9
 # Remote data dir, local copy, file pattern; names start with their UTC start (YYYY-MM-DDTHHMMSSZ).
 PULLS = [("/root/xemm/LIGHTER_ASTER_BOT/data", ROOT / "LIGHTER_ASTER_BOT" / "data-tokyo", "*/*.tape.zst"),
          ("/root/xemm/SCREENER/data", ROOT / "SCREENER" / "data-tokyo", "*.screen.zst")]
@@ -323,9 +327,11 @@ def pull(dry_run):
     ~2 MB/s, to spare the route this PC's live feeds share."""
     now = datetime.now(timezone.utc)
     print(f"{now:%Y-%m-%d %H:%M:%SZ} pull{' --dry-run' if dry_run else ''}", flush=True)
+    on_vps = {}
     for src, dest, pattern in PULLS:
         listing = ssh(f"cd {src} 2>/dev/null && stat -c '%s %n' {pattern} 2>/dev/null; true", capture=True).stdout
         sizes = {rel: int(size) for size, rel in (line.split(" ", 1) for line in listing.splitlines())}
+        on_vps[dest] = set(sizes)
         newest = {posixpath.dirname(rel): rel for rel in sorted(sizes)}
         closed = sorted(rel for rel in sizes if rel != newest[posixpath.dirname(rel)] and started(rel))
         manifest_path = dest / "pulled.json"
@@ -363,6 +369,7 @@ def pull(dry_run):
             ssh(f"cd {src} && rm -- " + " ".join(shlex.quote(r) for r in old))
         print(f"  {src}: {len(sizes)} files, {len(closed)} closed, {len(todo)} to copy"
               f"{'' if dry_run else f' ({copied} copied, {failed} failed)'}, {len(old)} past {KEEP_DAYS} days", flush=True)
+    prune_local(on_vps, dry_run)
     try:
         pull_runs(dry_run)
     except (OSError, tarfile.TarError) as e:
@@ -370,6 +377,26 @@ def pull(dry_run):
     if not dry_run:
         ssh(f"free=$(df -m --output=avail / | tail -1 | tr -d ' '); echo \"  VPS: $free MB free\";"
             f" [ \"$free\" -lt {FLOOR_MB} ] || systemctl start {RECORDER} {SCREENER}")
+
+
+def prune_local(on_vps, dry_run):
+    """Deletes the oldest local data files, across all PULLS, until they total LOCAL_CAP_BYTES.
+    Only files the VPS no longer has qualify: `pull` deletes a VPS file only while its local copy
+    exists, so dropping one the VPS still holds would leave that file on the VPS for good. Their
+    manifest entries stay, so they are never pulled again."""
+    files = [(started(p.name), p, dest) for _, dest, pattern in PULLS for p in dest.glob(pattern)]
+    total = sum(p.stat().st_size for _, p, _ in files)
+    gone = sorted((t, p) for t, p, dest in files if t and p.relative_to(dest).as_posix() not in on_vps[dest])
+    for _, p in gone:
+        if total <= LOCAL_CAP_BYTES:
+            break
+        size = p.stat().st_size
+        print(f"  {'would delete' if dry_run else 'delete'} local {p.relative_to(ROOT)} ({size / 1e6:.0f} MB)")
+        if not dry_run:
+            p.unlink()
+        total -= size
+    print(f"  local data: {total / 1e9:.2f} GB{' after the deletions' if dry_run else ''}"
+          f" (cap {LOCAL_CAP_BYTES / 1e9:.0f} GB)", flush=True)
 
 
 def pull_runs(dry_run):
