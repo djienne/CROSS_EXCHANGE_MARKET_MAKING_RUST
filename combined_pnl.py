@@ -278,7 +278,10 @@ def equity_change(path: Path, since: datetime, now: datetime) -> dict[str, Any] 
     if not rows:
         return None
     (start, first), (end, last) = rows[0], rows[-1]
-    return {"from": start, "until": end, "from_usd": first, "until_usd": last, "change_usdc": last - first}
+    # Its CAGR stands when the trade-based projection cannot (estimated recovery rows), but marks
+    # and any deposit or withdrawal move it too.
+    return {"from": start, "until": end, "from_usd": first, "until_usd": last, "change_usdc": last - first,
+            "cagr_pct": projection(last - first, first, start, end)["projected_cagr_pct"]}
 
 
 def combine(args: argparse.Namespace) -> dict[str, Any]:
@@ -458,7 +461,8 @@ def print_human(result: dict[str, Any]) -> None:
           f"incomplete trades: {result['total']['incomplete_trades']}")
     if eq := result["equity"]:
         print(f"Account equity (marks and funding included): {eq['from_usd']:.4f} -> {eq['until_usd']:.4f} USDC "
-              f"({fmt_money(eq['change_usdc'], places=4)}), {iso(eq['from'])} -> {iso(eq['until'])}")
+              f"({fmt_money(eq['change_usdc'], places=4)}), {iso(eq['from'])} -> {iso(eq['until'])}, "
+              f"CAGR {fmt_pct(eq['cagr_pct'], 2)}")
     print_table(
         "Projection",
         ["Metric", "Value"],

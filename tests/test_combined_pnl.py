@@ -208,6 +208,8 @@ class XemmSummaryTests(unittest.TestCase):
         days = {day: (d["trades"], Decimal(d["known_net_pnl_usdc"]), d["incomplete"]) for day, d in out["taker"]["by_day"].items()}
         self.assertEqual(days, {"2026-01-02": (1, Decimal(1), 0), "2026-01-03": (2, Decimal(1), 1)})
         self.assertEqual((Decimal(out["equity"]["from_usd"]), Decimal(out["equity"]["change_usdc"])), (Decimal(400), Decimal("-0.1")))
+        # Compounded over the 10790 whole seconds between the first and last sample in the window.
+        self.assertAlmostEqual(float(out["equity"]["cagr_pct"]), ((399.9 / 400) ** (365 * 86400 / 10790) - 1) * 100, places=6)
 
 
 if __name__ == "__main__":
