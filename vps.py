@@ -1,10 +1,11 @@
 """Run the dry runs, the market-data collectors and the live bot on the Tokyo VPS; bring their data home.
 
-  python vps.py sync      # upload tracked files (working tree), build, (re)start dry runs + recorder
+  python vps.py sync      # build here, upload the binary and tracked files (working tree),
+                          # (re)start dry runs + recorder
   python vps.py latency   # TCP-connect and HTTPS round trips to the venues, from the VPS
   python vps.py status    # services, memory, disk, runs/ and data sizes
   python vps.py logs [N] [MARKET]  # last N journal lines of a dry run (default 50, HYPE)
-  python vps.py screener  # upload, build and (re)start the pair screener's collector
+  python vps.py screener  # build here, upload and (re)start the pair screener's collector
   python vps.py pull [--dry-run]  # copy closed data files home, verify, prune the VPS's old ones
                                   # and the oldest local ones past LOCAL_CAP_BYTES;
                                   # copy the VPS's runs/ (live and dry runs) to LIGHTER_ASTER_BOT/runs/tokyo/
@@ -18,13 +19,13 @@ before extracting.
 Since 2026-10-10 the VPS collects and this PC stores (this PC's route to Tokyo stalls for tens of
 seconds): the dry runs, the tape recorder (`record --market HYPE`: Aster, Lighter and
 Hyperliquid, ~0.19 GB/day) and the screener's collector (full pair list, ~0.24 GB/day) run
-permanently there and nowhere else, and a Windows scheduled task runs `pull` daily (VPS.md). Disk stays bounded: journald 200 MB, the build dir
-<= 3 GB, a daily timer gzips the dry run's logs past 1 GB and stops the collectors below 4 GB
+permanently there and nowhere else, and a Windows scheduled task runs `pull` daily (VPS.md). Disk stays bounded: journald 200 MB, a daily timer gzips the dry run's logs past 1 GB and stops the collectors below 4 GB
 free, and `pull` deletes a VPS file only once copied, verified and KEEP_DAYS old.
 """
 import hashlib
 import io
 import json
+import os
 import posixpath
 import shlex
 import subprocess
@@ -230,18 +231,43 @@ def tracked_tar(folder="LIGHTER_ASTER_BOT"):
     return buf.getvalue()
 
 
+# The VPS does not compile (user 2026-12-05): a build there took 8 minutes at load 2.7 and into
+# swap, on the one CPU the live bot trades on. Binaries are built on this PC in a container of the
+# VPS's own OS and compiler (Ubuntu 22.04, glibc 2.35, Rust 1.92) and uploaded. This PC's WSL
+# Ubuntu is 24.04: a binary built there needs a newer glibc than the VPS has.
+BUILDER = "xemm-vps-build:ubuntu22.04-rust1.92"
+BUILDER_DOCKERFILE = b"""FROM ubuntu:22.04
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl && rm -rf /var/lib/apt/lists/*
+ENV PATH=/root/.cargo/bin:$PATH
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.92.0
+"""
+# Docker's share of this PC's CPUs for a build; other work runs here too.
+BUILD_CPUS = os.environ.get("BUILD_CPUS", "4")
+
+
+def build(crate, binary, commit=""):
+    """Compiles `crate` here for the VPS and puts its release binary in place there. The working
+    tree is mounted read-only at the VPS's own path; cargo's registry and target dir live in Docker
+    volumes, so a rebuild after a small change takes a few minutes. The new binary must load on the
+    VPS (`--help`) before it replaces the old one; running services keep the old file until restarted."""
+    subprocess.run(["docker", "build", "-q", "-t", BUILDER, "-"], input=BUILDER_DOCKERFILE, check=True)
+    volume = f"xemm-vps-target-{binary}:/target"
+    subprocess.run(["docker", "run", "--rm", "--cpus", BUILD_CPUS, "-v", f"{ROOT}:/root/xemm:ro", "-v", volume,
+                    "-v", "xemm-vps-cargo-registry:/root/.cargo/registry", "-v", "xemm-vps-cargo-git:/root/.cargo/git",
+                    "-e", "CARGO_TARGET_DIR=/target", "-e", f"GIT_COMMIT={commit}", "-w", f"/root/xemm/{crate}",
+                    BUILDER, "cargo", "build", "--release", "--locked", "--bin", binary], check=True)
+    data = subprocess.run(["docker", "run", "--rm", "-v", volume, BUILDER, "cat", f"/target/release/{binary}"],
+                          check=True, capture_output=True).stdout
+    path = f"~/xemm/{crate}/target/release/{binary}"
+    ssh(f"mkdir -p $(dirname {path}) && cat > {path}.new && chmod 755 {path}.new"
+        f" && {path}.new --help > /dev/null && mv {path}.new {path} && ls -l {path}", stdin=data)
+
+
 def sync():
-    ssh("mkdir -p ~/xemm && tar -x -C ~/xemm", stdin=tracked_tar())
-    # Ponytail: cargo never drops artifacts that a toolchain or dependency update orphans; past
-    # 3 GB start clean (a full build takes ~30 min on the 1 CPU). The apt cache is not needed.
-    ssh(f"apt-get clean; cd {REMOTE} && [ $(du -sm target 2>/dev/null | cut -f1) -lt 3072 ]"
-        " || (. ~/.cargo/env && cargo clean --release)")
-    # One job: the VPS has 1 CPU and ~1 GB RAM. Only the build needs swap: the thin-LTO link
-    # peaked at 1.27 of its 2.5 GB (2026-10-10); the running services use < 100 MB together.
-    # The binary logs the commit it was built from (`-dirty`: uncommitted edits went up too).
+    # The binary logs the commit it was built from (`-dirty`: uncommitted edits were built too).
     commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
-    # Niced: a live bot may be trading on the one CPU.
-    ssh(f". ~/.cargo/env && cd {REMOTE} && GIT_COMMIT={shlex.quote(commit)} CARGO_BUILD_JOBS=1 nice cargo build --release")
+    ssh("mkdir -p ~/xemm && tar -x -C ~/xemm", stdin=tracked_tar())
+    build("LIGHTER_ASTER_BOT", "lighter_aster_bot", commit)
     # The bot logs to stdout -> journald; cap it so the small disk only grows by runs/dry-run.
     ssh("mkdir -p /etc/systemd/journald.conf.d && printf '[Journal]\\nSystemMaxUse=200M\\n'"
         " > /etc/systemd/journald.conf.d/size.conf && systemctl restart systemd-journald")
@@ -298,7 +324,7 @@ def live(action, flags=""):
 
 def screener():
     ssh("mkdir -p ~/xemm && tar -x -C ~/xemm", stdin=tracked_tar("SCREENER"))
-    ssh(". ~/.cargo/env && cd ~/xemm/SCREENER && CARGO_BUILD_JOBS=1 nice cargo build --release")
+    build("SCREENER", "screener")
     ssh(f"cat > /etc/systemd/system/{SCREENER}.service <<'EOF'\n{SCREENER_UNIT}EOF\n"
         f"systemctl daemon-reload && systemctl enable -q {SCREENER} && systemctl restart {SCREENER}"
         f" && sleep 5 && systemctl --no-pager status {SCREENER} | head -5")

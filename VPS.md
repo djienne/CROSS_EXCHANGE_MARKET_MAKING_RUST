@@ -5,7 +5,7 @@
 | Connect | `ssh -i ~/.ssh/id_rsa root@<VPS_IP>`; the address is in the local, git-ignored `vps.env` (`VPS_HOST=root@<ip>`), which `vps.py` reads |
 | Key | `~/.ssh/id_rsa` on the Windows box (never commit it) |
 | Host | Tokyo, Ubuntu 22.04 (kernel 5.15.0-203), 1 vCPU, ~1 GB RAM + 2.5 GB swap (`/swapfile2g` + a 0.5 GB partition), 25 GB disk; no snapd, fwupd masked (2026-10-19) |
-| Toolchain | rustup, Rust 1.92 (`. ~/.cargo/env`), build-essential; no Docker |
+| Toolchain | None needed: since 2026-12-05 `vps.py` builds the binaries on the Windows box, in an Ubuntu 22.04 + Rust 1.92 container, and uploads them. rustup, Rust 1.92 and build-essential are still installed; no Docker |
 | Code | `/root/xemm/LIGHTER_ASTER_BOT` (git-tracked files only), plus `lighter.env` and `hyperliquid.env` at mode 600 once `vps.py live creds` sent them |
 | Services | `xemm-dryrun`, `xemm-dryrun-hl`, `xemm-dryrun-lh`, `xemm-dryrun-cashcat-lh` (systemd): `run --market HYPE` / `HYPE-HL` / `HYPE-LH` / `CASHCAT-LH` `--mode dry-run --ack-breaker` (Aster-Lighter, Aster-Hyperliquid, Lighter-Hyperliquid twice), 512 MB cap each, SIGINT stop; their simulated venues take free ports (`[dry_run]` ports 0) |
 | Live | `xemm-live`: `run --market CASHCAT-LH --mode live`, REAL orders. Only `vps.py live start` starts it, never `sync` or a boot; a halt leaves it stopped. 512 MB cap, SIGINT stop (460 s), niced above the rest |
@@ -46,7 +46,7 @@ pull happens:
   stops the dry runs, moves the logs to `runs/archive/<UTC time>/`, restarts the dry runs and
   gzips the logs (13x smaller, ~6 MB/day: years of the 25 GB disk). Nothing is deleted. The bot
   appends to these logs and never reads them back, so they move only while it is stopped.
-- journald is capped at 200 MB, and the cargo build dir at 3 GB (a clean rebuild past that).
+- journald is capped at 200 MB.
 - The apt cache is cleared.
 
 `/usr/local/sbin/xemm-dryrun-archive 1` archives now (the argument is the threshold in MB).
@@ -56,7 +56,7 @@ pull happens:
 From the repository root on Windows:
 
 ```
-python vps.py sync      # upload tracked files (uncommitted edits too), build, restart the dry runs and recorder
+python vps.py sync      # build here, upload the binary and tracked files (uncommitted edits too), restart the dry runs and recorder
 python vps.py status    # services, memory, disk, runs/ and data sizes
 python vps.py pull      # bring the collectors' closed files home (also daily, scheduled)
 python vps.py logs 100 HYPE-LH   # a dry run's journal tail (default 50 lines, HYPE)
@@ -71,12 +71,18 @@ the unit is rewritten without the flags once started, so a later start cannot re
 `live creds` sends the Lighter and Hyperliquid env files (the live route has no Aster leg); never
 let one Lighter API key trade from two hosts at once (its nonces are per process).
 
-The release build (thin LTO, one job) takes a while on one CPU and leans on swap; the running dry
-run keeps going until the restart, but its timing is noisier while cargo runs.
+The VPS does not compile. `sync` and `screener` build the release binary on the Windows box with
+Docker, in a container of the VPS's own OS and compiler (image `xemm-vps-build:ubuntu22.04-rust1.92`,
+built on first use; the working tree mounted read-only; cargo's registry and target dir in the
+Docker volumes `xemm-vps-*`), upload it beside the old one, check that it loads there (`--help`) and
+only then move it into place. Running services keep the old file until restarted. `BUILD_CPUS=8
+python vps.py sync` gives the build more than its default 4 CPUs. Before 2026-12-05 the VPS built
+it: 8 minutes at load 2.7 and into swap for a two-line change, on the CPU the live bot trades on.
+The Windows box's WSL Ubuntu is 24.04; a binary built there needs a newer glibc than the VPS's 2.35.
 
 ## Screener collector
 
-`python vps.py screener` uploads the tracked `SCREENER/` files, builds them and (re)starts the pair
+`python vps.py screener` builds the screener here, uploads it with the tracked `SCREENER/` files and (re)starts the pair
 screener's collector as `xemm-screener`, with the full pair list: 400 MB cap, niced below the dry
 run, enabled at boot. `pull`
 copies its files to `SCREENER/data-tokyo/` (git-ignored), which `python screener_summary.py`
