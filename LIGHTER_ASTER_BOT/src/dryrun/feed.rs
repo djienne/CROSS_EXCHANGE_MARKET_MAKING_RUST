@@ -571,7 +571,7 @@ pub async fn aster_stream(url: String, label: &str, mut on: impl FnMut(Wire<'_>)
 }
 
 async fn aster_session(url: &str, on: &mut impl FnMut(Wire<'_>)) -> Result<()> {
-    let (ws, _) = tokio_tungstenite::connect_async(url).await.context("connect")?;
+    let ws = crate::connectors::connect_guarded(url).await.context("connect")?;
     let (mut write, mut read) = ws.split();
     loop {
         let Some(msg) = tokio::time::timeout(UPSTREAM_IDLE, read.next()).await.context("silent upstream")? else {
@@ -756,7 +756,7 @@ pub async fn hyperliquid_stream(url: String, subscriptions: Vec<Value>, label: &
 }
 
 async fn hyperliquid_session(url: &str, subscriptions: &[Value], on: &mut impl FnMut(Wire<'_>)) -> Result<()> {
-    let (ws, _) = tokio_tungstenite::connect_async(url).await.context("connect")?;
+    let ws = crate::connectors::connect_guarded(url).await.context("connect")?;
     let (mut write, mut read) = ws.split();
     for subscription in subscriptions {
         let subscribe = json!({"method": "subscribe", "subscription": subscription});
