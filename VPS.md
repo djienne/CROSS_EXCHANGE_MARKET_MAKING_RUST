@@ -79,6 +79,8 @@ only then move it into place. Running services keep the old file until restarted
 python vps.py sync` gives the build more than its default 4 CPUs. Before 2026-12-05 the VPS built
 it: 8 minutes at load 2.7 and into swap for a two-line change, on the CPU the live bot trades on.
 The Windows box's WSL Ubuntu is 24.04; a binary built there needs a newer glibc than the VPS's 2.35.
+The VPS's old build trees were deleted on 2026-12-05 (0.87 GB); each `target/release/` there now
+holds only the binary its units run.
 
 ## Screener collector
 
