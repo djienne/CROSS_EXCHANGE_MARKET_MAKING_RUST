@@ -58,6 +58,7 @@ From the repository root on Windows:
 ```
 python vps.py sync      # build here, upload the binary and tracked files (uncommitted edits too), restart the dry runs and recorder
 python vps.py status    # services, memory, disk, runs/ and data sizes
+python vps.py check     # status + live summary + dry-run summary (--pull refreshes runs/, --offline skips SSH, --live-only skips dry runs)
 python vps.py pull      # bring the collectors' closed files home (also daily, scheduled)
 python vps.py logs 100 HYPE-LH   # a dry run's journal tail (default 50 lines, HYPE)
 python vps.py latency   # TCP and HTTPS round trips to Aster, Lighter, Hyperliquid

@@ -4,6 +4,8 @@
                           # (re)start dry runs + recorder
   python vps.py latency   # TCP-connect and HTTPS round trips to the venues, from the VPS
   python vps.py status    # services, memory, disk, runs/ and data sizes
+  python vps.py check [--pull] [--offline] [--live-only] [--since RFC3339]
+                          # one-shot status + live summary + dry-run summary
   python vps.py logs [N] [MARKET]  # last N journal lines of a dry run (default 50, HYPE)
   python vps.py screener  # build here, upload and (re)start the pair screener's collector
   python vps.py pull [--dry-run]  # copy closed data files home, verify, prune the VPS's old ones
@@ -27,6 +29,7 @@ import io
 import json
 import os
 import posixpath
+import re
 import shlex
 import subprocess
 import sys
@@ -451,6 +454,191 @@ def pull_runs(dry_run):
     print(f"  {REMOTE}/runs: {sum(m.isfile() for m in files)} files copied to {RUNS_COPY}", flush=True)
 
 
+def status():
+    ssh(f"systemctl --no-pager status {UNITS} {LIVE} | grep -E '^. |Active:|Memory:'; free -h; df -h /; du -sh {REMOTE}/runs/*; "
+        f"systemctl list-timers {SERVICE}-archive.timer --no-pager | head -2; "
+        f"echo recorder: $(systemctl is-active {RECORDER}) screener: $(systemctl is-active {SCREENER}); "
+        f"du -sh {REMOTE}/data/* ~/xemm/SCREENER/data 2>/dev/null; true")
+
+
+def _parse_ts(ts):
+    # Python 3.10 fromisoformat rejects 9-digit nanosecond fractions.
+    ts = re.sub(r"(\.\d{6})\d+", r"\1", ts.strip())
+    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+def _fmt_age(seconds):
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    if seconds < 3600:
+        return f"{seconds / 60:.1f}m"
+    if seconds < 86400:
+        return f"{seconds / 3600:.1f}h"
+    return f"{seconds / 86400:.1f}d"
+
+
+def _last_jsonl(path):
+    if not path.exists():
+        return None
+    with path.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if size == 0:
+            return None
+        chunk = min(size, 65536)
+        while True:
+            f.seek(size - chunk)
+            lines = [l for l in f.read(chunk).splitlines() if l.strip()]
+            if len(lines) >= 2 or chunk == size:
+                return json.loads(lines[-1].decode("utf-8"))
+            chunk = min(size, chunk * 2)
+
+
+def _margin_buffer_usd():
+    cfg = ROOT / "LIGHTER_ASTER_BOT" / "bot.toml"
+    if not cfg.exists():
+        return None
+    m = re.search(r'^\s*margin_buffer_usd\s*=\s*"([^"]+)"', cfg.read_text(encoding="utf-8"), re.M)
+    return float(m.group(1)) if m else None
+
+
+def _venue_names(market, last_trade):
+    if last_trade and last_trade.get("first_venue") and last_trade.get("hedge_venue"):
+        return last_trade["first_venue"], last_trade["hedge_venue"]
+    if market.endswith("-LH"):
+        return "lighter", "hyperliquid"
+    if market.endswith("-HL"):
+        return "aster", "hyperliquid"
+    return "aster", "lighter"
+
+
+def _equity_at_or_after(path, target_ts):
+    if not path.exists() or not target_ts:
+        return None
+    target_prefix = target_ts[:19]
+    target = _parse_ts(target_ts)
+    with path.open(encoding="utf-8") as f:
+        for line in f:
+            idx = line.find('"timestamp":"')
+            if idx < 0:
+                continue
+            ts_prefix = line[idx + 13:idx + 32]
+            if ts_prefix < target_prefix:
+                continue
+            row = json.loads(line)
+            ts = row.get("timestamp")
+            if ts and _parse_ts(ts) >= target and row.get("total_equity_usd") is not None:
+                return float(row["total_equity_usd"])
+    return None
+
+
+def live_summary(since=None):
+    """Condense live bot state, combined_pnl.py and bot_stats.py for every live market in RUNS_COPY."""
+    copied = RUNS_COPY / "pulled_at.txt"
+    now = datetime.now(timezone.utc)
+    if copied.exists():
+        pulled_raw = copied.read_text(encoding="utf-8").strip()
+        age = _fmt_age(max(0.0, (now - _parse_ts(pulled_raw)).total_seconds()))
+        print(f"the Tokyo VPS's live runs, copied {pulled_raw} ({age} ago)")
+    markets = sorted(p.name[len("bot-"):-len(".state.json")] for p in RUNS_COPY.glob("bot-*.state.json"))
+    if not markets:
+        print(f"no live state in {RUNS_COPY}")
+        return
+    margin_buf = _margin_buffer_usd()
+    for market in markets:
+        cmd_tail = ["--market", market, "--runs", str(RUNS_COPY), "--json"] + (["--since", since] if since else [])
+        pnl = json.loads(subprocess.run([sys.executable, str(ROOT / "combined_pnl.py"), *cmd_tail],
+                                        check=True, capture_output=True, text=True).stdout)
+        stats = json.loads(subprocess.run([sys.executable, str(ROOT / "bot_stats.py"), *cmd_tail],
+                                          check=True, capture_output=True, text=True).stdout)
+        state = json.loads((RUNS_COPY / f"bot-{market}.state.json").read_text(encoding="utf-8"))
+        last_tr = _last_jsonl(RUNS_COPY / f"trades_{market}.jsonl")
+        last_opp = _last_jsonl(RUNS_COPY / f"opportunities_{market}.jsonl")
+        v1, v2 = _venue_names(market, last_tr)
+        acct = (state.get("accounts") or {}).get("taker") or (state.get("accounts") or {}).get("xemm") or {}
+        pos = (state.get("positions") or {}).get("taker") or (state.get("positions") or {}).get("xemm") or {}
+        t, c, eq = stats["taker"], stats["controller"], pnl.get("equity") or {}
+        st_tr = state.get("trades") or {}
+
+        print(f"== LIVE {market}: state {state.get('timestamp', '?')[:19]}Z, mode={state.get('run_mode')}, "
+              f"rights={state.get('rights')}, halt={state.get('halt')}")
+        if eq:
+            cagr = f", CAGR {float(eq['cagr_pct']):.2f}%" if eq.get("cagr_pct") is not None else ""
+            print(f"  equity: ${float(eq['from_usd']):.4f} -> ${float(eq['until_usd']):.4f} "
+                  f"({float(eq['change_usdc']):+.4f}{cagr}) [{eq['from'][:10]} -> {eq['until'][:10]}]")
+        if acct:
+            a1, a2 = float(acct.get("aster_available_usd", 0)), float(acct.get("lighter_available_usd", 0))
+            e1, e2 = float(acct.get("aster_equity_usd", 0)), float(acct.get("lighter_equity_usd", 0))
+            flag1 = f" [<= buf ${margin_buf:.0f}!]" if margin_buf is not None and a1 <= margin_buf else ""
+            flag2 = f" [<= buf ${margin_buf:.0f}!]" if margin_buf is not None and a2 <= margin_buf else ""
+            print(f"  venues: {v1} eq ${e1:.2f} / avail ${a1:.2f}{flag1} | "
+                  f"{v2} eq ${e2:.2f} / avail ${a2:.2f}{flag2}")
+        if pos:
+            print(f"  position: {v1} {pos.get('aster_qty')} / {v2} {pos.get('lighter_qty')} "
+                  f"(net {pos.get('net_qty')}), open orders {acct.get('aster_open_orders', 0)}/{acct.get('lighter_open_orders', 0)}")
+        tot = pnl["total"]
+        wins = t.get("wins", 0)
+        confirmed = t.get("trades", 0)
+        wr = f"{100 * wins / confirmed:.1f}%" if confirmed else "-"
+        est = tot.get("estimated_net_pnl_usdc")
+        est_s = f", est recovery {float(est):+.4f}" if est is not None else ""
+        print(f"  trades (all): {tot['trades']} total ({confirmed} confirmed, {wins} wins [{wr}], "
+              f"{tot['incomplete_trades']} incomplete), known net {float(tot['known_net_pnl_usdc']):+.4f}{est_s}")
+        if st_tr:
+            sw, st_n = st_tr.get("wins", 0), st_tr.get("trades", 0)
+            swr = f"{100 * sw / st_n:.1f}%" if st_n else "-"
+            kn = st_tr.get("known_net_pnl_usdc")
+            kn_s = f"{float(kn):+.4f}" if kn is not None else "?"
+            print(f"  session (since {str(st_tr.get('since', '?'))[:19]}Z): {st_n} trades, {sw} wins [{swr}], "
+                  f"known net {kn_s}, incomplete {st_tr.get('incomplete_trades', 0)}")
+        exp_m = (t.get("expected_gross_bps") or {}).get("mean")
+        real_m = (t.get("realized_gross_bps") or {}).get("mean")
+        net_m = (t.get("net_bps") or {}).get("mean")
+        fill_p50 = (t.get("lighter_fill_ms") or {}).get("p50")
+        gate = t.get("gate") or {}
+        gate_thr = gate.get("threshold_bps")
+        gate_s = f"{float(gate_thr):.2f} bps" if gate_thr is not None else "n/a"
+        fill_s = f"{float(fill_p50):.1f} ms" if fill_p50 is not None else "-"
+        print(f"  edge: kept {t.get('edge_kept')}, gross {exp_m}->{real_m} bps, net {net_m} bps, "
+              f"fill p50 {fill_s}, gate {gate_s} ({gate.get('history_samples')} samples)")
+        for direction, d in (t.get("by_direction") or {}).items():
+            print(f"    {direction}: {d['trades']} trades, net {float(d['net_usd']):+.4f}, kept {d['edge_kept']}")
+        if last_tr:
+            lt_ts = last_tr["timestamp"]
+            idle = _fmt_age(max(0.0, (_parse_ts(stats["now"]) - _parse_ts(lt_ts)).total_seconds()))
+            drift = ""
+            if eq and eq.get("until_usd") is not None:
+                eq_then = _equity_at_or_after(RUNS_COPY / f"bot-{market}.equity.jsonl", lt_ts)
+                if eq_then is not None:
+                    drift = f", equity drift since {float(eq['until_usd']) - eq_then:+.4f}"
+            print(f"  last trade: {lt_ts[:19]}Z ({idle} idle){drift}")
+        if last_opp:
+            print(f"  last opp: {last_opp.get('timestamp', '?')[:19]}Z {last_opp.get('direction')} "
+                  f"gross {float(last_opp.get('gross_edge_bps', 0)):.2f} bps decision={last_opp.get('decision')}")
+        print(f"  halts: {len(c['halts'])}{' (last ' + c['halts'][-1] + ')' if c['halts'] else ''}, "
+              f"network paused {c['network_paused_s']} s")
+
+
+def check(argv):
+    """One-shot VPS checkup: live VPS status, optional runs/ pull, live summary, dry-run summary."""
+    do_pull = "--pull" in argv
+    offline = "--offline" in argv
+    live_only = "--live-only" in argv
+    since = argv[argv.index("--since") + 1] if "--since" in argv and argv.index("--since") + 1 < len(argv) else None
+    if not offline:
+        print("=== VPS STATUS ===", flush=True)
+        status()
+    if do_pull and not offline:
+        print("\n=== PULL RUNS ===", flush=True)
+        pull_runs(False)
+    print("\n=== LIVE SUMMARY ===", flush=True)
+    live_summary(since=since)
+    if not live_only:
+        print("\n=== DRY-RUN SUMMARY ===", flush=True)
+        cmd = [sys.executable, str(ROOT / "dryrun_summary.py")] + (["--since", since] if since else [])
+        subprocess.run(cmd, check=True)
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "sync":
@@ -458,10 +646,9 @@ def main():
     elif cmd == "latency":
         ssh("python3 -", stdin=LATENCY.encode())
     elif cmd == "status":
-        ssh(f"systemctl --no-pager status {UNITS} {LIVE} | grep -E '^. |Active:|Memory:'; free -h; df -h /; du -sh {REMOTE}/runs/*; "
-            f"systemctl list-timers {SERVICE}-archive.timer --no-pager | head -2; "
-            f"echo recorder: $(systemctl is-active {RECORDER}) screener: $(systemctl is-active {SCREENER}); "
-            f"du -sh {REMOTE}/data/* ~/xemm/SCREENER/data 2>/dev/null; true")
+        status()
+    elif cmd == "check":
+        check(sys.argv[2:])
     elif cmd == "screener":
         screener()
     elif cmd == "live":
