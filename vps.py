@@ -216,10 +216,14 @@ for host, path in hosts:
 # are ridden out.
 OPTS = ["-i", str(KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30",
         "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+# Seconds for one command or file; minutes are normal. On 2026-12-23 an ssh.exe never exited after its
+# command had finished, and Windows ended the whole pull 3 h later.
+HANG_S = 900
 
 
 def ssh(cmd, stdin=None, capture=False):
-    return subprocess.run(["ssh", *OPTS, HOST, cmd], input=stdin, check=True, capture_output=capture, text=capture)
+    return subprocess.run(["ssh", *OPTS, HOST, cmd], input=stdin, check=True, capture_output=capture, text=capture,
+                          timeout=HANG_S)
 
 
 def tracked_tar(folder="LIGHTER_ASTER_BOT"):
@@ -379,8 +383,12 @@ def pull(dry_run):
             local.parent.mkdir(parents=True, exist_ok=True)
             part = local.with_name(local.name + ".part")
             # A relative target: scp would read a drive letter (C:) as a host name.
-            got = subprocess.run(["scp", "-q", "-l", "16000", *OPTS, f"{HOST}:{src}/{rel}", part.name], cwd=part.parent)
-            if got.returncode != 0 or sha256(part) != remote[rel]:
+            try:
+                copied_ok = subprocess.run(["scp", "-q", "-l", "16000", *OPTS, f"{HOST}:{src}/{rel}", part.name],
+                                           cwd=part.parent, timeout=HANG_S).returncode == 0
+            except subprocess.TimeoutExpired:
+                copied_ok = False
+            if not copied_ok or sha256(part) != remote[rel]:
                 part.unlink(missing_ok=True)
                 failed += 1
                 print(f"  FAILED {rel}: copy or checksum; the next pull retries it")
@@ -401,7 +409,7 @@ def pull(dry_run):
     prune_local(on_vps, dry_run)
     try:
         pull_runs(dry_run)
-    except (OSError, tarfile.TarError) as e:
+    except (OSError, tarfile.TarError, subprocess.TimeoutExpired) as e:
         print(f"  FAILED runs/ copy ({e}); the next pull retries it", flush=True)
     if not dry_run:
         ssh(f"free=$(df -m --output=avail / | tail -1 | tr -d ' '); echo \"  VPS: $free MB free\";"
@@ -445,7 +453,8 @@ def pull_runs(dry_run):
         " $(find . -maxdepth 1 -type f ! -name '*.lock'); [ $? -le 1 ]")
     RUNS_COPY.mkdir(parents=True, exist_ok=True)
     part = RUNS_COPY / "runs.tgz.part"
-    subprocess.run(["scp", "-q", "-l", "16000", *OPTS, f"{HOST}:/tmp/runs.tgz", part.name], cwd=RUNS_COPY, check=True)
+    subprocess.run(["scp", "-q", "-l", "16000", *OPTS, f"{HOST}:/tmp/runs.tgz", part.name], cwd=RUNS_COPY, check=True,
+                   timeout=HANG_S)
     with tarfile.open(part) as tar:
         files = [m for m in tar.getmembers() if (m.isfile() or m.isdir()) and not m.name.startswith("/") and ".." not in m.name.split("/")]
         tar.extractall(RUNS_COPY, members=files)
@@ -655,14 +664,14 @@ def main():
         flags = "".join(f" {f}" for f in ("--ack-breaker", "--reset-breaker-baseline") if f in sys.argv[3:])
         live(sys.argv[2] if len(sys.argv) > 2 else "status", flags)
     elif cmd == "pull":
-        # It starts over after a dropped connection: every step is idempotent.
+        # It starts over after a dropped or hung connection: every step is idempotent.
         for attempt in range(3):
             if attempt:
                 time.sleep(300)
             try:
                 return pull("--dry-run" in sys.argv[2:])
-            except subprocess.CalledProcessError as e:
-                print(f"  attempt {attempt + 1} failed ({e.returncode}: {e.cmd[-1][:60]})", flush=True)
+            except subprocess.SubprocessError as e:
+                print(f"  attempt {attempt + 1} failed ({getattr(e, 'returncode', 'hung')}: {e.cmd[-1][:60]})", flush=True)
         sys.exit(1)
     elif cmd == "logs":
         n = sys.argv[2] if len(sys.argv) > 2 else "50"
