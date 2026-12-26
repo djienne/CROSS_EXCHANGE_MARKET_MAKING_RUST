@@ -22,6 +22,9 @@ pub struct Config {
 pub struct Collect {
     pub min_volume_usd: f64,
     pub max_pairs: usize,
+    /// Coins followed whatever their volume or rank: those a bot trades (`--always`).
+    #[serde(default)]
+    pub always: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

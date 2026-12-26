@@ -82,6 +82,8 @@ MemoryMax=512M
 WantedBy=multi-user.target
 """
 
+# {coins}: the live and dry-run coins, recorded whatever their volume. CASHCAT, live, fell under the
+# $200k floor on Lighter and went unrecorded from 2026-12-08 to 12-26.
 SCREENER_UNIT = """[Unit]
 Description=Pair screener collector (public data, full pair list)
 After=network-online.target
@@ -89,7 +91,7 @@ Wants=network-online.target
 
 [Service]
 WorkingDirectory=/root/xemm/SCREENER
-ExecStart=/root/xemm/SCREENER/target/release/screener collect
+ExecStart=/root/xemm/SCREENER/target/release/screener --always {coins} collect
 Restart=always
 RestartSec=10
 KillSignal=SIGINT
@@ -313,6 +315,8 @@ def live(action, flags=""):
         def unit(flags):
             return (f"cat > /etc/systemd/system/{LIVE}.service <<'EOF'\n{LIVE_UNIT.format(market=LIVE_MARKET, flags=flags)}EOF\n"
                     "systemctl daemon-reload")
+        # First, so the coin about to trade is recorded even if the start fails.
+        ssh(f"{screener_unit()} || {{ systemctl daemon-reload; systemctl try-restart {SCREENER}; }}")
         try:
             ssh(f"{unit(flags)} && if systemctl is-active -q {LIVE}; then echo already running; else systemctl start {LIVE}; fi"
                 f" && sleep 5 && systemctl --no-pager status {LIVE} | head -5")
@@ -329,10 +333,17 @@ def live(action, flags=""):
         ssh(f"systemctl --no-pager status {LIVE} | head -5; true")
 
 
+def screener_unit():
+    """Shell that writes the screener's unit file; its status is 0 if the file was already the same."""
+    coins = ",".join(sorted({m.split("-")[0] for m in [LIVE_MARKET, *DRY_RUNS.values()]}))
+    path = f"/etc/systemd/system/{SCREENER}.service"
+    return f"cat > {path}.new <<'EOF'\n{SCREENER_UNIT.format(coins=coins)}EOF\ncmp -s {path}.new {path} && rm {path}.new || {{ mv {path}.new {path}; false; }}"
+
+
 def screener():
     ssh("mkdir -p ~/xemm && tar -x -C ~/xemm", stdin=tracked_tar("SCREENER"))
     build("SCREENER", "screener")
-    ssh(f"cat > /etc/systemd/system/{SCREENER}.service <<'EOF'\n{SCREENER_UNIT}EOF\n"
+    ssh(f"{screener_unit()}\n"
         f"systemctl daemon-reload && systemctl enable -q {SCREENER} && systemctl restart {SCREENER}"
         f" && sleep 5 && systemctl --no-pager status {SCREENER} | head -5")
 

@@ -15,6 +15,10 @@ pub const HYPERLIQUID_INFO: &str = "https://api.hyperliquid.xyz/info";
 /// A name match counts only if the prices agree this closely (Aster `BB` and Lighter `BB` differ
 /// ~7.9M-fold: different assets).
 const MAX_PRICE_MISMATCH: f64 = 0.02;
+/// The same for a coin in `[collect] always`, known to be one asset: Lighter's price is its last
+/// trade, which on a thin coin can be over 2% old, and a skipped coin goes unrecorded for a day.
+/// Still refuses another asset or a wrong unit.
+const MAX_ALWAYS_MISMATCH: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -90,9 +94,25 @@ pub struct LighterListing {
     pub volume_usd: f64,
 }
 
-/// The pairs (most liquid first, at most `max_pairs`), and the name matches dropped by the price
-/// check with their price ratio.
-pub fn match_pairs(aster: &[AsterListing], lighter: &[LighterListing], min_volume_usd: f64, max_pairs: usize) -> (Vec<Pair>, Vec<(String, f64)>) {
+/// Whether `[collect] always` names `symbol`'s coin, on any venue and in any unit.
+fn always(cfg: &Collect, symbol: &str) -> bool {
+    cfg.always.iter().any(|c| units(c).0 == units(symbol).0)
+}
+
+/// Whether two prices, `ratio` apart, are of one asset.
+fn same_asset(ratio: f64, always: bool) -> bool {
+    ratio.is_finite() && (ratio - 1.0).abs() <= if always { MAX_ALWAYS_MISMATCH } else { MAX_PRICE_MISMATCH }
+}
+
+/// The `always` coins, then the most liquid pairs, `max_pairs` in all (never fewer than the former).
+fn keep_best(pairs: &mut Vec<Pair>, cfg: &Collect) {
+    let kept = |p: &Pair| always(cfg, &p.right.symbol);
+    pairs.sort_by(|x, y| kept(y).cmp(&kept(x)).then(liquidity(y).total_cmp(&liquidity(x))));
+    pairs.truncate(cfg.max_pairs.max(pairs.iter().filter(|p| kept(p)).count()));
+}
+
+/// The pairs (`keep_best`), and the name matches dropped by the price check with their price ratio.
+pub fn match_pairs(aster: &[AsterListing], lighter: &[LighterListing], cfg: &Collect) -> (Vec<Pair>, Vec<(String, f64)>) {
     let by_symbol: HashMap<&str, &AsterListing> = aster.iter().map(|a| (a.symbol.as_str(), a)).collect();
     let (mut pairs, mut mismatched) = (Vec::new(), Vec::new());
     for l in lighter {
@@ -106,11 +126,11 @@ pub fn match_pairs(aster: &[AsterListing], lighter: &[LighterListing], min_volum
             continue;
         };
         let ratio = l.price / (a.price * scale);
-        if !ratio.is_finite() || (ratio - 1.0).abs() > MAX_PRICE_MISMATCH {
+        if !same_asset(ratio, always(cfg, s)) {
             mismatched.push((s.clone(), ratio));
             continue;
         }
-        if a.volume_usd.min(l.volume_usd) >= min_volume_usd {
+        if always(cfg, s) || a.volume_usd.min(l.volume_usd) >= cfg.min_volume_usd {
             pairs.push(Pair {
                 name: qualified(s),
                 left: Market { venue: Venue::Aster, symbol: a.symbol.clone(), id: None, subtypes: a.subtypes.clone(), volume_usd: a.volume_usd },
@@ -119,8 +139,7 @@ pub fn match_pairs(aster: &[AsterListing], lighter: &[LighterListing], min_volum
             });
         }
     }
-    pairs.sort_by(|x, y| liquidity(y).total_cmp(&liquidity(x)));
-    pairs.truncate(max_pairs);
+    keep_best(&mut pairs, cfg);
     (pairs, mismatched)
 }
 
@@ -148,17 +167,16 @@ fn match_hyperliquid(markets: &[(Market, f64)], hl: &[(Market, f64)], cfg: &Coll
             let scale = count / other_count;
             let ratio = price / (other * scale);
             let name = format!("{}-H:{}", m.venue.code(), h.symbol);
-            if !ratio.is_finite() || (ratio - 1.0).abs() > MAX_PRICE_MISMATCH {
+            if !same_asset(ratio, always(cfg, &h.symbol)) {
                 mismatched.push((name, ratio));
-            } else if m.volume_usd.min(h.volume_usd) >= cfg.min_volume_usd {
+            } else if always(cfg, &h.symbol) || m.volume_usd.min(h.volume_usd) >= cfg.min_volume_usd {
                 matches.push(Pair { name, left: m.clone(), right: h.clone(), scale });
             }
         }
         // Ambiguous listings must not overwrite the same gate key.
         if matches.len() == 1 { pairs.push(matches.pop().unwrap()); }
     }
-    pairs.sort_by(|x, y| liquidity(y).total_cmp(&liquidity(x)));
-    pairs.truncate(cfg.max_pairs);
+    keep_best(&mut pairs, cfg);
     (pairs, mismatched)
 }
 
@@ -259,7 +277,7 @@ pub async fn discover(cfg: &Collect) -> Result<(Vec<Pair>, Vec<(String, f64)>)> 
     let (aster, lighter, hl) = tokio::join!(aster, lighter, hl);
     let aster = aster.unwrap_or_else(|e| { tracing::warn!("Aster discovery unavailable: {e:#}"); Vec::new() });
     let lighter = lighter.unwrap_or_else(|e| { tracing::warn!("Lighter discovery unavailable: {e:#}"); Vec::new() });
-    let (mut pairs, mut mismatched) = match_pairs(&aster, &lighter, cfg.min_volume_usd, cfg.max_pairs);
+    let (mut pairs, mut mismatched) = match_pairs(&aster, &lighter, cfg);
     match hl {
         Ok(hl) => {
             let a: Vec<_> = aster.iter().map(|m| (Market { venue: Venue::Aster, symbol: m.symbol.clone(), id: None, subtypes: m.subtypes.clone(), volume_usd: m.volume_usd }, m.price)).collect();
@@ -304,12 +322,17 @@ mod tests {
             lighter("DOGE", 3, 0.2, 9e6),
             lighter("ZZZ", 99, 1.0, 9e6),
         ];
-        let (pairs, mismatched) = match_pairs(&a, &l, 200_000.0, 10);
+        let cfg = |max_pairs, always: &[&str]| Collect { min_volume_usd: 200_000.0, max_pairs, always: always.iter().map(|c| c.to_string()).collect() };
+        let (pairs, mismatched) = match_pairs(&a, &l, &cfg(10, &[]));
         let names: Vec<(&str, &str, f64)> = pairs.iter().map(|p| (p.right.symbol.as_str(), p.left.symbol.as_str(), p.scale)).collect();
         // Ordered by the smaller venue volume: HYPE 24M, NOT 2M, SKHYNIX 1M; DOGE's Aster side is thin.
         assert_eq!(names, [("HYPE", "HYPEUSDT", 1.0), ("1000NOT", "NOTUSDT", 1000.0), ("SKHYNIXUSD", "SKHYNIXUSDT", 1.0)]);
         assert_eq!(mismatched, [("BB".to_string(), 7_900_000.0)]);
-        assert_eq!(match_pairs(&a, &l, 200_000.0, 1).0.len(), 1);
+        assert_eq!(match_pairs(&a, &l, &cfg(1, &[])).0.len(), 1);
+        // A traded coin stays, first, under the volume floor and past the pair limit; another asset does not.
+        let names = |p: Vec<Pair>| p.into_iter().map(|p| p.right.symbol).collect::<Vec<_>>();
+        assert_eq!(names(match_pairs(&a, &l, &cfg(2, &["DOGE", "BB"])).0), ["DOGE", "HYPE"]);
+        assert_eq!(names(match_pairs(&a, &l, &cfg(1, &["DOGE", "NOT"])).0), ["1000NOT", "DOGE"]);
     }
 
     #[test]
@@ -320,7 +343,7 @@ mod tests {
         let market = |venue, symbol: &str, price| (Market { venue, symbol: symbol.into(), id: Some(1), subtypes: vec![], volume_usd: 300_000.0 }, price);
         let a = [market(Venue::Aster, "PEPEUSDT", 0.00001), market(Venue::Aster, "BTCUSDT", 60000.0)];
         let l = [market(Venue::Lighter, "1000PEPE", 0.01), market(Venue::Lighter, "BTC", 6.0)];
-        let cfg = Collect { min_volume_usd: 200_000.0, max_pairs: 100 };
+        let cfg = Collect { min_volume_usd: 200_000.0, max_pairs: 100, always: vec![] };
         let (ap, _) = match_hyperliquid(&a, &hl, &cfg);
         let (lp, skipped) = match_hyperliquid(&l, &hl, &cfg);
         assert_eq!((ap.len(), lp.len(), skipped.len()), (2, 1, 1));
@@ -328,6 +351,12 @@ mod tests {
         assert_eq!(pepe.scale, 1000.0);
         assert_eq!(lp[0].scale, 1.0);
         assert_eq!((0.01 / pepe.scale) * (7.0 * pepe.scale), 0.01 * 7.0);
-        assert_eq!(match_hyperliquid(&a, &hl, &Collect { max_pairs: 1, ..cfg }).0.len(), 1);
+        assert_eq!(match_hyperliquid(&a, &hl, &Collect { max_pairs: 1, ..cfg.clone() }).0.len(), 1);
+        // The live coin on 2026-12-08: under the floor on Lighter, its last trade there 3% off.
+        let thin = |price| [(Market { venue: Venue::Lighter, symbol: "1000PEPE".into(), id: Some(1), subtypes: vec![], volume_usd: 37_000.0 }, price)];
+        let live = Collect { always: vec!["PEPE".into()], ..cfg.clone() };
+        assert_eq!(match_hyperliquid(&thin(0.0103), &hl, &live).0.len(), 1);
+        assert_eq!(match_hyperliquid(&thin(0.01), &hl, &cfg).0.len(), 0);
+        assert_eq!(match_hyperliquid(&thin(10.0), &hl, &live).0.len(), 0);
     }
 }

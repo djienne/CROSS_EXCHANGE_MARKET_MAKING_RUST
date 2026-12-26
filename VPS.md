@@ -87,7 +87,8 @@ holds only the binary its units run.
 
 `python vps.py screener` builds the screener here, uploads it with the tracked `SCREENER/` files and (re)starts the pair
 screener's collector as `xemm-screener`, with the full pair list: 400 MB cap, niced below the dry
-run, enabled at boot. `pull`
+run, enabled at boot. The coins of the live bot and the dry runs are always followed, whatever
+their volume (`--always`); `live start` updates that list when the live market changed. `pull`
 copies its files to `SCREENER/data-tokyo/` (git-ignored), which `python screener_summary.py`
 scores by default (SCREENER/README.md, "Files").
 

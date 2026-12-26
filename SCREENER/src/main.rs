@@ -21,6 +21,9 @@ use tokio_util::sync::CancellationToken;
 struct Cli {
     #[arg(long, default_value = "screener.toml")]
     config: PathBuf,
+    /// Coins to follow whatever their volume or rank, those a bot trades: CASHCAT,HYPE.
+    #[arg(long, global = true, value_delimiter = ',')]
+    always: Vec<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -44,7 +47,8 @@ async fn main() -> Result<()> {
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).with_ansi(terminal).init();
     let cli = Cli::parse();
-    let cfg = config::Config::load(&cli.config)?;
+    let mut cfg = config::Config::load(&cli.config)?;
+    cfg.collect.always.extend(cli.always);
     match cli.command {
         Command::Universe => {
             let (pairs, mismatched) = universe::discover(&cfg.collect).await?;

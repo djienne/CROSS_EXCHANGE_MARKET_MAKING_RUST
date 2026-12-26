@@ -41,6 +41,10 @@ runs apart from the bot, with its own crate, image, container and data.
   `kPEPE`/`1000PEPE` scales), prices within 2%, and at least $200k 24 h volume on both venues. The
   100-pair limit is **per combination**. Hyperliquid covers native perpetuals only; spot and
   builder/HIP-3 markets are excluded. Pairs refresh at UTC midnight.
+- **Traded coins.** `--always CASHCAT,HYPE` (or `always` in `[collect]`) follows those coins on
+  every combination that lists them, whatever their volume or rank, with prices within 50%.
+  `vps.py` passes the live and dry-run coins. Without it CASHCAT, live, fell under the floor on
+  Lighter ($37k a day) and was recorded on 7 of the 38 days from 2026-11-19 to 12-26.
 - **Outages.** A venue unavailable then (or at boot) leaves the combination of the other two
   running, is retried every 5 minutes, and rejoins in a new run as soon as it answers. A silent
   connection is dropped after 30 s and its books are unknown until it returns. Reconnect backoff
@@ -162,7 +166,11 @@ or trading connector is imported.
   modeled. The distance gate's 1 bps re-arm hysteresis is not modeled either.
 - **Stablecoin parity.** USD-equivalent results assume USDT/USDC parity and omit conversion costs.
 - **No funding.** Funding is not scored: Lighter's funding sources disagree on units. Check it by
-  hand for a candidate pair.
+  hand for a candidate pair. It can outweigh the trades: from 2026-12-12 to 12-26 the live CASHCAT
+  pair, held near its cap, paid ~$0.68 net (public hourly rates; Lighter's `fundings` `rate` is
+  percent per hour) against $0.11 of trades, and its equity fell $0.58.
+- **Thin coins are understated.** The bot prices over up to 20 levels, the report needs $130 at the
+  top of book: on 2026-12-03, 04 and 06 the live bot made 41 CASHCAT trades, the report 8.
 
 ## Files
 
