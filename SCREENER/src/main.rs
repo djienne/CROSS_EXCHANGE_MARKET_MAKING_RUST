@@ -24,6 +24,9 @@ struct Cli {
     /// Coins to follow whatever their volume or rank, those a bot trades: CASHCAT,HYPE.
     #[arg(long, global = true, value_delimiter = ',')]
     always: Vec<String>,
+    /// Overrides a setting of the config file: --set report.clip_usd=20 (repeatable).
+    #[arg(long, global = true)]
+    set: Vec<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -47,7 +50,7 @@ async fn main() -> Result<()> {
     let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).with_ansi(terminal).init();
     let cli = Cli::parse();
-    let mut cfg = config::Config::load(&cli.config)?;
+    let mut cfg = config::Config::load(&cli.config, &cli.set)?;
     cfg.collect.always.extend(cli.always);
     match cli.command {
         Command::Universe => {

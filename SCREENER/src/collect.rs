@@ -617,7 +617,7 @@ pub fn add_gates(gates: &mut HashMap<String, (Gate, Samples)>, lines: impl Itera
     let current = now - now.rem_euclid(WINDOW_MS);
     for line in lines {
         let Some(w) = line.strip_prefix("S\t").and_then(|json| serde_json::from_str::<Window>(json).ok()) else { continue };
-        let (gate, earlier) = gates.entry(universe::qualified(&w.p)).or_default();
+        let (gate, earlier) = gates.entry(universe::qualified(&w.p).into_owned()).or_default();
         if w.t >= current {
             for (bin, n) in w.samples {
                 *earlier.entry(bin).or_default() += n;
@@ -1209,7 +1209,7 @@ mod tests {
         let pairs = [al, ah, lh];
         let (markets, destinations) = routing(&pairs);
         assert_eq!(markets.len(), 3);
-        let cfg = Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/screener.toml"))).unwrap();
+        let cfg = Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/screener.toml")), &[]).unwrap();
         let rec = Recording::new(&cfg.report, &pairs);
         let mut c = Collector::new(&rec, &pairs, HashMap::new(), 0);
         for (i, m) in markets.iter().enumerate() {

@@ -1,6 +1,7 @@
 //! The pairs to watch: perps listed on two of Aster, Lighter and Hyperliquid, matched by name,
 //! confirmed by price and filtered by 24 h volume.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -52,8 +53,8 @@ pub struct Pair {
 }
 
 /// Old files used unqualified Lighter symbols. There is no HIP-3 namespace in this screener.
-pub fn qualified(name: &str) -> String {
-    if name.contains(':') { name.to_string() } else { format!("A-L:{name}") }
+pub fn qualified(name: &str) -> Cow<'_, str> {
+    if name.contains(':') { name.into() } else { format!("A-L:{name}").into() }
 }
 
 /// Only the reader knows the old schema. Existing compressed files are never rewritten.
@@ -68,7 +69,7 @@ pub fn read_pairs(text: &str) -> Result<Vec<Pair>> {
         let p = match p {
             Stored::Current(p) => p,
             Stored::Legacy { name, aster, lighter_id, scale, aster_subtypes, aster_volume_usd, lighter_volume_usd } => Pair {
-                name: qualified(&name), scale,
+                name: qualified(&name).into(), scale,
                 left: Market { venue: Venue::Aster, symbol: aster, id: None, subtypes: aster_subtypes, volume_usd: aster_volume_usd },
                 right: Market { venue: Venue::Lighter, symbol: name, id: Some(lighter_id), subtypes: vec![], volume_usd: lighter_volume_usd },
             },
@@ -132,7 +133,7 @@ pub fn match_pairs(aster: &[AsterListing], lighter: &[LighterListing], cfg: &Col
         }
         if always(cfg, s) || a.volume_usd.min(l.volume_usd) >= cfg.min_volume_usd {
             pairs.push(Pair {
-                name: qualified(s),
+                name: qualified(s).into(),
                 left: Market { venue: Venue::Aster, symbol: a.symbol.clone(), id: None, subtypes: a.subtypes.clone(), volume_usd: a.volume_usd },
                 right: Market { venue: Venue::Lighter, symbol: s.clone(), id: Some(l.id), subtypes: vec![], volume_usd: l.volume_usd },
                 scale,

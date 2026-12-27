@@ -72,6 +72,7 @@ docker compose run --rm report                      # the ranking of data/ (this
 docker compose run --rm report --since 2026-09-27 --lighter premium --json
 docker compose run --rm report --latency 2          # sensitivity: every latency doubled
 docker compose run --rm report --data data-tokyo --since 2026-10-27 --scenario tokyo   # venue clocks
+docker compose run --rm report --data data-tokyo --pairs L-H: --taker-only --set report.clip_usd=20 --json
 ```
 
 `report` is its own service (profile `report`, never started by `up`): it holds every recorded
@@ -80,6 +81,12 @@ and 2026-10-12 to 10-18 (~236 M lines) went over 16 GB. Parsing/replay buffers a
 so the history that fits under the 8 GB cap varies with market activity. `--pair-groups N` reads
 the files N times, scoring 1/N of the pairs each time: the same report in N times the time, with
 less memory (10-17 at N=3: 0.67 GB instead of 1.36). `screener_summary.py` picks N itself.
+
+It reads the files and scores the pairs on as many threads as its container has CPUs (4). On
+2026-12-27 the 14 days to 12-25 at N=8 took 5 min 19 s (36 min before that day, the same
+report), and 7 days of `--pairs L-H: --taker-only` 24 s in one pass. `--pairs` keeps the pairs
+whose name starts so; `--taker-only` skips XEMM and adds each taker trade to the JSON (`log`);
+`--set table.key=value` overrides a setting of `screener.toml`.
 
 ## Reading the report
 
@@ -165,8 +172,8 @@ or trading connector is imported.
   later (the recording ends 2 s after a print), and an opposite fill that nets it meanwhile is not
   modeled. The distance gate's 1 bps re-arm hysteresis is not modeled either.
 - **Stablecoin parity.** USD-equivalent results assume USDT/USDC parity and omit conversion costs.
-- **No funding.** Funding is not scored: Lighter's funding sources disagree on units. Check it by
-  hand for a candidate pair. It can outweigh the trades: from 2026-12-12 to 12-26 the live CASHCAT
+- **No funding.** The report does not score it; `coin_select.py` (../VPS.md, "Coin review") adds it
+  to the Lighter/Hyperliquid pairs' taker. It can outweigh the trades: from 2026-12-12 to 12-26 the live CASHCAT
   pair, held near its cap, paid ~$0.68 net (public hourly rates; Lighter's `fundings` `rate` is
   percent per hour) against $0.11 of trades, and its equity fell $0.58.
 - **Thin coins are understated.** The bot prices over up to 20 levels, the report needs $130 at the

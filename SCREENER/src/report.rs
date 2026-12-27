@@ -21,8 +21,10 @@
 //!   `--scenario` rebuilds them on the venues' clocks (`timeline`): decisions and quotes on the bot's
 //!   view (each venue a constant delay after its stamp), fills and hedges on the venues' books.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{Days, NaiveDate};
@@ -62,6 +64,12 @@ pub struct Args {
     /// 1.36). 12-18/10 (~236 M lines) went over 16 GB in one pass.
     #[arg(long, default_value_t = 1)]
     pair_groups: u64,
+    /// Only the pairs whose name starts with this: L-H:, or L-H:CASHCAT.
+    #[arg(long, default_value = "")]
+    pairs: String,
+    /// Only the taker (no XEMM, prints not read), each of its trades in the JSON (`log`).
+    #[arg(long)]
+    taker_only: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -185,7 +193,7 @@ fn timeline(s: &Series, delays: Option<[i64; 2]>) -> (Vec<State>, Vec<State>, Ve
 #[derive(Default)]
 struct Data {
     pairs: BTreeMap<String, Pair>,
-    series: BTreeMap<String, Series>,
+    series: HashMap<String, Series>,
     /// (file, recording, history?, format version)
     recordings: Vec<(String, Recording, bool, u64)>,
     /// The scored span [from, to) in ms: `--since` 00:00 to the day after `--until`, UTC. A day's
@@ -193,6 +201,9 @@ struct Data {
     scored: Option<(i64, i64)>,
     /// (group, groups): only the pairs of one `--pair-groups` pass; None for all.
     group: Option<(u64, u64)>,
+    /// `--pairs` and `--taker-only`.
+    prefix: String,
+    taker_only: bool,
 }
 
 /// A pair's group of `n` (FNV-1a: the same in every pass and on every platform).
@@ -202,66 +213,84 @@ fn group_of(pair: &str, n: u64) -> u64 {
 
 impl Data {
     fn mine(&self, pair: &str) -> bool {
-        self.group.is_none_or(|(g, n)| group_of(pair, n) == g)
+        pair.starts_with(&self.prefix) && self.group.is_none_or(|(g, n)| group_of(pair, n) == g)
+    }
+
+    fn series(&mut self, pair: &str) -> &mut Series {
+        if !self.series.contains_key(pair) {
+            self.series.insert(pair.to_string(), Series::default());
+        }
+        self.series.get_mut(pair).unwrap()
     }
 
     /// Adds one line of `file`. A history file (a day before `--since`) gives only its samples,
     /// for the gate.
     fn add(&mut self, file: &str, line: &str, history: bool) -> Result<()> {
-        let f: Vec<&str> = line.split('\t').collect();
-        if !history && matches!(f[0], "B" | "T" | "R") && f.len() > 1 && !self.scores(f[1].parse()?) {
-            return Ok(());
+        // Most lines are another pair's: they are left before the split and the numbers.
+        let (kind, rest) = line.split_once('\t').unwrap_or((line, ""));
+        let mut pair = Cow::Borrowed("");
+        if matches!(kind, "B" | "T" | "R") {
+            if history || (kind == "T" && self.taker_only) {
+                return Ok(());
+            }
+            let mut head = rest.splitn(3, '\t');
+            let t = head.next().unwrap_or("");
+            pair = universe::qualified(head.next().with_context(|| format!("{file}: a {kind} line without its pair"))?);
+            if !self.mine(&pair) || !self.scores(t.parse()?) {
+                return Ok(());
+            }
         }
-        if matches!(f[0], "B" | "T" | "R") && f.len() > 2 && !self.mine(&universe::qualified(f[2])) {
-            return Ok(());
-        }
-        match f[0] {
+        // On the stack: 11 slots tell a longest line (10 fields) from a longer one.
+        let mut f = [""; 11];
+        let fields = f.iter_mut().zip(line.split('\t')).map(|(slot, field)| *slot = field).count();
+        match kind {
             "P" => {
                 let params: Value = serde_json::from_str(f[1])?;
                 let version = params["version"].as_u64().unwrap_or(1);
                 ensure!(version <= 4, "{file}: unsupported screener format");
                 let mut rec: Recording = serde_json::from_value(params["recording"].clone()).with_context(|| format!("{file}: not written by this screener version"))?;
-                rec.floors = rec.floors.into_iter().map(|(k, v)| (universe::qualified(&k), v)).collect();
+                rec.floors = rec.floors.into_iter().map(|(k, v)| (universe::qualified(&k).into_owned(), v)).collect();
                 self.recordings.push((file.to_string(), rec, history, version));
             }
             "U" => {
                 for mut p in universe::read_pairs(f[1])? {
-                    p.name = universe::qualified(&p.name);
+                    p.name = universe::qualified(&p.name).into_owned();
                     self.pairs.insert(p.name.clone(), p);
                 }
             }
-            "B" if !history => {
+            "B" => {
                 // v3 adds the legs' ages.
-                ensure!(f.len() == 8 || f.len() == 10, "{file}: a B line of {} fields, not 8 or 10 (sizes, not depth flags?)", f.len());
-                let n: Vec<f64> = f[3..7].iter().map(|x| x.parse()).collect::<Result<_, _>>()?;
+                ensure!(fields == 8 || fields == 10, "{file}: a B line of {fields} fields, not 8 or 10 (sizes, not depth flags?)");
+                let n: [f64; 4] = [f[3].parse()?, f[4].parse()?, f[5].parse()?, f[6].parse()?];
                 let flags: u8 = f[7].parse()?;
                 // A side holding the recorded depth (`depth_flags`) gets an infinite size, the
                 // others none: `px * size >= depth_usd` answers as it did on the live book.
                 let size = |bit: u8| if flags >> bit & 1 == 1 { f64::INFINITY } else { 0.0 };
                 let a = Bbo { bid: n[0], bid_size: size(0), ask: n[1], ask_size: size(1) };
                 let l = Bbo { bid: n[2], bid_size: size(2), ask: n[3], ask_size: size(3) };
-                let age = if f.len() == 10 { [f[8].parse()?, f[9].parse()?] } else { [0, 0] };
-                self.series.entry(universe::qualified(f[2])).or_default().states.push(State { t: f[1].parse()?, a, l, age });
+                let age = if fields == 10 { [f[8].parse()?, f[9].parse()?] } else { [0, 0] };
+                self.series(&pair).states.push(State { t: f[1].parse()?, a, l, age });
             }
-            "T" if !history => {
-                ensure!(f.len() == 7 || f.len() == 8, "{file}: a T line of {} fields, not 7 or 8", f.len());
-                let age = if f.len() == 8 { f[7].parse()? } else { 0 };
+            "T" => {
+                ensure!(fields == 7 || fields == 8, "{file}: a T line of {fields} fields, not 7 or 8");
+                let age = if fields == 8 { f[7].parse()? } else { 0 };
                 let trade = Trade { t: f[1].parse()?, venue: leg(file, f[3])?, price: f[4].parse()?, size: f[5].parse()?, buy: f[6] == "B", age };
-                self.series.entry(universe::qualified(f[2])).or_default().trades.push(trade);
+                self.series(&pair).trades.push(trade);
             }
-            "R" if !history => {
-                ensure!(f.len() == 5, "{file}: an R line of {} fields, not 5", f.len());
-                self.series.entry(universe::qualified(f[2])).or_default().marks.push((f[1].parse()?, leg(file, f[3])?, f[4].parse()?));
+            "R" => {
+                ensure!(fields == 5, "{file}: an R line of {fields} fields, not 5");
+                self.series(&pair).marks.push((f[1].parse()?, leg(file, f[3])?, f[4].parse()?));
             }
             "S" => {
                 let mut s: Value = serde_json::from_str(f[1])?;
-                s["p"] = Value::String(universe::qualified(s["p"].as_str().context("summary without pair")?));
-                if !self.mine(s["p"].as_str().unwrap_or_default()) {
+                let pair = universe::qualified(s["p"].as_str().context("summary without pair")?).into_owned();
+                if !self.mine(&pair) {
                     return Ok(());
                 }
+                s["p"] = Value::String(pair.clone());
                 let t = s["t"].as_i64().context("a summary without its time")?;
                 let scored = !history && self.scores(t);
-                let series = self.series.entry(s["p"].as_str().unwrap_or_default().to_string()).or_default();
+                let series = self.series(&pair);
                 series.windows.push((t, serde_json::from_value(s["samples"].clone())?));
                 if scored {
                     series.summaries.push(s);
@@ -274,6 +303,20 @@ impl Data {
 
     fn scores(&self, t: i64) -> bool {
         self.scored.is_none_or(|(from, to)| from <= t && t < to)
+    }
+
+    /// Adds a later file's data.
+    fn append(&mut self, later: Data) {
+        self.pairs.extend(later.pairs);
+        self.recordings.extend(later.recordings);
+        for (pair, mut s) in later.series {
+            let all = self.series(&pair);
+            all.states.append(&mut s.states);
+            all.trades.append(&mut s.trades);
+            all.marks.append(&mut s.marks);
+            all.summaries.append(&mut s.summaries);
+            all.windows.append(&mut s.windows);
+        }
     }
 
     /// Puts each series in time order (a pre-roll can be written after later states).
@@ -292,22 +335,39 @@ fn leg(file: &str, code: &str) -> Result<Leg> {
     Ok(match code { "A" | "0" => Leg::Left, "L" | "1" => Leg::Right, _ => bail!("{file}: invalid leg {code}") })
 }
 
-/// The data of the days `since..=until`, plus the samples of the `history_days` before `since`;
+/// `f` of each item, on every CPU this process may use (a container's limit counts), in the items'
+/// order.
+fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(items.len());
+    let mut done: Vec<(usize, Result<R>)> = std::thread::scope(|scope| {
+        let work = || std::iter::from_fn(|| { let i = next.fetch_add(1, Ordering::Relaxed); items.get(i).map(|item| (i, f(item))) }).collect::<Vec<_>>();
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        workers.into_iter().flat_map(|w| w.join().expect("a worker panicked")).collect()
+    });
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
+/// The data of the days `--since..=--until`, plus the samples of the `history_days` before `since`;
 /// with a `group`, only its pairs' series.
-fn load(dir: &Path, since: Option<&str>, until: Option<&str>, history_days: u64, group: Option<(u64, u64)>) -> Result<Data> {
+fn load(args: &Args, history_days: u64, group: Option<(u64, u64)>) -> Result<Data> {
+    let (since, until) = (args.since.as_deref(), args.until.as_deref());
     let first = since.map(|s| -> Result<String> { Ok((NaiveDate::parse_from_str(s, "%Y-%m-%d")? - Days::new(history_days)).to_string()) }).transpose()?;
     let midnight = |day: &str| -> Result<i64> { Ok(NaiveDate::parse_from_str(day, "%Y-%m-%d")?.and_time(chrono::NaiveTime::MIN).and_utc().timestamp_millis()) };
     let from = since.map(midnight).transpose()?.unwrap_or(i64::MIN);
     let to = until.map(|u| midnight(u).map(|t| t + 86_400_000)).transpose()?.unwrap_or(i64::MAX);
-    let mut data = Data { scored: Some((from, to)), group, ..Data::default() };
-    for file in crate::store::files(dir, first.as_deref(), until)? {
+    let empty = || Data { scored: Some((from, to)), group, prefix: args.pairs.clone(), taker_only: args.taker_only, ..Data::default() };
+    let days = parallel(&crate::store::files(&args.data, first.as_deref(), until)?, |file| {
+        let mut data = empty();
         let name = file.file_name().unwrap_or_default().to_string_lossy().to_string();
         // Names start with the day: "2026-09-25T..." sorts before "2026-09-26".
         let history = since.is_some_and(|s| name.as_str() < s);
-        for line in crate::store::read(&file)? {
-            data.add(&name, &line, history)?;
-        }
-    }
+        crate::store::each(file, |line| data.add(&name, line, history))?;
+        Ok(data)
+    })?;
+    let mut data = empty();
+    days.into_iter().for_each(|day| data.append(day));
     Ok(data.sorted())
 }
 
@@ -330,6 +390,10 @@ pub struct TakerResult {
     pub by_direction: [(usize, f64, f64, usize); 2],
     #[serde(skip)]
     pub by_day: BTreeMap<i64, f64>,
+    /// With `--taker-only`, each trade: time (ms), left base bought (sold if negative), mid, its
+    /// cash after fees.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<(i64, f64, f64, f64)>,
 }
 
 pub struct TakerSim<'a> {
@@ -423,6 +487,7 @@ pub fn simulate_taker(states: &[State], fills: &[State], windows: &[(i64, Sample
         let d = &mut r.by_direction[!buy_left as usize];
         (d.0, d.1, d.2) = (d.0 + 1, d.1 + net, d.2 + gross / mid * 1e4);
         *r.by_day.entry(day(s.t)).or_default() += net;
+        r.log.push((s.t, signed, mid, net));
         last_trade = s.t;
     }
     if let Some((way, _, true)) = held {
@@ -631,7 +696,7 @@ fn weighted(summaries: &[Value], key: &str) -> Option<f64> {
     (w > 0.0).then(|| x / w)
 }
 
-fn score(cfg: &Report, latency: f64, pair: &Pair, series: &Series, timing: Timing) -> Result<Score> {
+fn score(cfg: &Report, latency: f64, pair: &Pair, series: &Series, timing: Timing, taker_only: bool) -> Result<Score> {
     let lighter = cfg.lighter()?;
     let built;
     let (states, fills, trades, uncovered_days) = match timing {
@@ -653,7 +718,7 @@ fn score(cfg: &Report, latency: f64, pair: &Pair, series: &Series, timing: Timin
     let per_day = |x: f64| if days > 0.0 { x / days } else { 0.0 };
     let close_basis_bps = series.summaries.iter().rev().find_map(|s| s["basis"].as_f64());
 
-    let taker = simulate_taker(
+    let mut taker = simulate_taker(
         states,
         fills,
         &series.windows,
@@ -670,7 +735,13 @@ fn score(cfg: &Report, latency: f64, pair: &Pair, series: &Series, timing: Timin
             marks: &series.marks,
         },
     );
+    if !taker_only {
+        taker.log.clear();
+    }
     let xemm = |maker: Leg, required_bps: f64, distance: Option<(f64, f64)>| {
+        if taker_only {
+            return XemmResult::default();
+        }
         let (own, hedge) = match maker { Leg::Left => (left, right), Leg::Right => (right, left) };
         let sim = XemmSim {
             maker,
@@ -726,7 +797,7 @@ fn score(cfg: &Report, latency: f64, pair: &Pair, series: &Series, timing: Timin
         ("xemm_fixed", s.xemm_fixed.pnl_usd, &s.xemm_fixed.by_day),
         ("xemm_reverse_fixed", s.xemm_reverse_fixed.pnl_usd, &s.xemm_reverse_fixed.by_day),
     ];
-    let (best, pnl, by_day) = candidates.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    let (best, pnl, by_day) = candidates.into_iter().take(if taker_only { 1 } else { 3 }).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
     let by_day = by_day.clone();
     (s.best, s.best_usd_day, s.best_days_positive) = (best, per_day(pnl), by_day.values().filter(|&&v| v > 0.0).count());
     s.best_by_day = by_day;
@@ -844,7 +915,7 @@ fn rank(cfg: &Report, lighter: &crate::config::LighterTier, args: &Args, timing:
     let (mut scores, mut up_days, mut ages) = (Vec::new(), BTreeMap::<String, BTreeMap<i64, bool>>::new(), BTreeMap::new());
     for g in 0..args.pair_groups {
         let group = (args.pair_groups > 1).then_some((g, args.pair_groups));
-        let data = load(&args.data, args.since.as_deref(), args.until.as_deref(), (cfg.taker.gate_window_hours / 24.0).ceil() as u64, group)?;
+        let data = load(args, (cfg.taker.gate_window_hours / 24.0).ceil() as u64, group)?;
         for (file, rec, history, version) in data.recordings.iter().filter(|_| g == 0) {
             rec.check(cfg, lighter, &data.pairs).with_context(|| format!("{file}: these settings would trade on moments it did not record"))?;
             ensure!(*history || *version >= 4 || !matches!(timing, Timing::Delays(_)), "{file}: format v{version} has no venue stamps or stall spans for a scenario; score newer days (--since)");
@@ -856,9 +927,8 @@ fn rank(cfg: &Report, lighter: &crate::config::LighterTier, args: &Args, timing:
             }
         }
         let empty = Series::default();
-        for p in data.pairs.values().filter(|p| data.mine(&p.name)) {
-            scores.push(score(cfg, args.latency, p, data.series.get(&p.name).unwrap_or(&empty), timing)?);
-        }
+        let mine: Vec<&Pair> = data.pairs.values().filter(|p| data.mine(&p.name)).collect();
+        scores.extend(parallel(&mine, |p| score(cfg, args.latency, p, data.series.get(&p.name).unwrap_or(&empty), timing, args.taker_only))?);
         feed_ages(&data, &mut ages);
         for (name, s) in data.series {
             let days = up_days.entry(name).or_default();
@@ -933,10 +1003,12 @@ fn feed_delays(ages: Ages) -> BTreeMap<universe::Venue, Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use crate::collect::{Collector, Event};
+
+    fn args(dir: &Path, pair_groups: u64) -> Args {
+        Args { data: dir.into(), since: None, until: None, lighter: None, latency: 1.0, scenario: None, json: true, pair_groups, pairs: String::new(), taker_only: false }
+    }
 
     fn bbo(bid: f64, ask: f64) -> Bbo {
         Bbo { bid, bid_size: 100.0, ask, ask_size: 100.0 }
@@ -1135,7 +1207,7 @@ mod tests {
     }
 
     fn recording_case(venues: (universe::Venue, universe::Venue)) {
-        let cfg = crate::config::Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/screener.toml"))).unwrap().report;
+        let cfg = crate::config::Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/screener.toml")), &[]).unwrap().report;
         let mut pair = universe::read_pairs(r#"[{"name":"X","aster":"XUSDT","lighter_id":1,"scale":1.0,"aster_subtypes":[],"aster_volume_usd":0.0,"lighter_volume_usd":0.0}]"#).unwrap().pop().unwrap();
         pair.left.venue = venues.0; pair.right.venue = venues.1;
         pair.name = format!("{}-{}:X", venues.0.code(), venues.1.code());
@@ -1223,7 +1295,7 @@ mod tests {
             (cfg.lighter_tier, cfg.taker.gate_percentile) = (tier.into(), percentile);
             rec.check(&cfg, cfg.lighter().unwrap(), &data.pairs).unwrap();
             rec.check_latency(&cfg, &pair, latency).unwrap();
-            let score = |series: &Series, timing| score(&cfg, latency, &pair, series, timing).unwrap();
+            let score = |series: &Series, timing| score(&cfg, latency, &pair, series, timing, false).unwrap();
             let taker = |s: &Score| (s.taker_gated.trades, s.taker_gated.unresolved, s.taker_gated.by_day.clone());
             let xemm = |s: &Score| [&s.xemm_fixed, &s.xemm_reverse_fixed, &s.xemm_best, &s.xemm_reverse_best].map(|x| (x.fills, x.unresolved, x.required_bps, x.by_day.clone()));
             // On venue time a quote reaches back its age plus the print's delay here (up to 0.3 s),
@@ -1302,7 +1374,8 @@ mod tests {
         };
         file("2026-10-10T000000Z.screen.zst", &[DAY - 43_200_000]);
         file("2026-10-11T000000Z.screen.zst", &[DAY - 1, DAY, DAY + 43_200_000, DAY + 86_400_000 + 6_000]);
-        let data = load(&dir, Some("2026-10-11"), Some("2026-10-11"), 1, None).unwrap();
+        let day = || Some("2026-10-11".to_string());
+        let data = load(&Args { since: day(), until: day(), ..args(&dir, 1) }, 1, None).unwrap();
         let x = &data.series["A-L:X"];
         assert_eq!(x.states.iter().map(|s| s.t).collect::<Vec<_>>(), [DAY, DAY + 43_200_000]);
         assert_eq!(x.trades.len(), 2);
@@ -1335,10 +1408,9 @@ mod tests {
             let file = format!("2026-10-{}T000000Z.screen.zst", 11 + d);
             std::fs::write(dir.join(file), zstd::bulk::compress(lines.as_bytes(), 3).unwrap()).unwrap();
         }
-        let cfg = crate::config::Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/screener.toml"))).unwrap().report;
+        let cfg = crate::config::Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/screener.toml")), &[]).unwrap().report;
         let report = |pair_groups| {
-            let args = Args { data: dir.clone(), since: None, until: None, lighter: None, latency: 1.0, scenario: None, json: true, pair_groups };
-            let (scores, stability, delays) = rank(&cfg, cfg.lighter().unwrap(), &args, Timing::Arrival).unwrap();
+            let (scores, stability, delays) = rank(&cfg, cfg.lighter().unwrap(), &args(&dir, pair_groups), Timing::Arrival).unwrap();
             (serde_json::to_value(&scores).unwrap(), scores.iter().map(|s| s.best_by_day.clone()).collect::<Vec<_>>(), stability, delays)
         };
         let groups: std::collections::BTreeSet<u64> = names.iter().map(|n| group_of(&universe::qualified(n), 3)).collect();
@@ -1348,6 +1420,14 @@ mod tests {
         assert!(one.1.iter().any(|by_day| by_day.values().any(|&v| v != 0.0)), "some pair should trade");
         assert!(one.2.is_some() && one.3.len() == 2, "the stability and both venues' delays are compared: {:?} {:?}", one.2, one.3);
         assert_eq!(report(3), one);
+        // --pairs and --taker-only: that pair's same taker, with its trades.
+        let only = Args { pairs: "A-L:V".into(), taker_only: true, ..args(&dir, 1) };
+        let (v, ..) = rank(&cfg, cfg.lighter().unwrap(), &only, Timing::Arrival).unwrap();
+        assert_eq!(v.iter().map(|s| (s.pair.as_str(), s.best)).collect::<Vec<_>>(), [("A-L:V", "taker")]);
+        let mut taker = v[0].taker_gated.clone();
+        assert!(taker.trades > 0 && taker.log.len() == taker.trades);
+        taker.log.clear();
+        assert_eq!(serde_json::to_value(&taker).unwrap(), one.0.as_array().unwrap().iter().find(|s| s["pair"] == "A-L:V").unwrap()["taker_gated"]);
         // The delays' quantiles from counts are those of the sorted samples 1 3 3 5 9.
         let counts: BTreeMap<i32, u64> = [(1, 1), (3, 2), (5, 1), (9, 1)].into();
         let delays = feed_delays([(universe::Venue::Aster, [counts, BTreeMap::new()])].into());
@@ -1357,7 +1437,7 @@ mod tests {
 
     #[test]
     fn old_and_new_files_share_only_the_aster_lighter_history() {
-        let cfg = crate::config::Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/screener.toml"))).unwrap().report;
+        let cfg = crate::config::Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/screener.toml")), &[]).unwrap().report;
         let old = r#"[{"name":"X","aster":"XUSDT","lighter_id":1,"scale":1.0,"aster_subtypes":[],"aster_volume_usd":0.0,"lighter_volume_usd":0.0}]"#;
         let mut pairs = universe::read_pairs(old).unwrap();
         let rec = Recording::new(&cfg, &pairs);

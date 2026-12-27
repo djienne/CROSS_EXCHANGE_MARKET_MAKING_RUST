@@ -144,9 +144,18 @@ pub struct Xemm {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> Result<Config> {
+    /// The file's settings, with `set`'s `table.key=value` over the keys it has.
+    pub fn load(path: &Path, set: &[String]) -> Result<Config> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let mut doc: toml::Table = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        for entry in set {
+            let (key, value) = entry.split_once('=').with_context(|| format!("--set {entry}: not key=value"))?;
+            let (tables, name) = key.rsplit_once('.').with_context(|| format!("--set {entry}: no table"))?;
+            let table = tables.split('.').try_fold(&mut doc, |t, k| t.get_mut(k)?.as_table_mut());
+            let old = table.and_then(|t| t.get_mut(name)).with_context(|| format!("--set {entry}: no {key} in {}", path.display()))?;
+            *old = toml::from_str::<toml::Table>(&format!("v = {value}")).with_context(|| format!("--set {entry}"))?.remove("v").unwrap();
+        }
+        let cfg: Config = doc.try_into().with_context(|| format!("parsing {}", path.display()))?;
         cfg.report.validate()?;
         ensure!(cfg.collect.max_pairs > 0 && cfg.collect.min_volume_usd.is_finite() && cfg.collect.min_volume_usd >= 0.0, "invalid universe limits");
         Ok(cfg)
@@ -221,12 +230,16 @@ mod tests {
 
     #[test]
     fn the_shipped_config_loads_and_group_b_beats_rwa() {
-        let cfg = Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/screener.toml"))).unwrap();
+        let cfg = Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/screener.toml")), &[]).unwrap();
         let r = &cfg.report;
         let stock = vec!["STOCK".to_string(), "Semiconductor".to_string()];
         assert_eq!(r.aster_taker_bps("SKHYNIXUSDT", &stock), 10.0);
         assert_eq!(r.aster_taker_bps("NVDAUSDT", &stock), 1.25);
         assert_eq!(r.aster_taker_bps("HYPEUSDT", &[]), 4.0);
         assert_eq!(r.lighter().unwrap().taker_delay_ms, 300.0);
+        let set = |s: &str| Config::load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/screener.toml")), &[s.to_string()]);
+        assert_eq!(set("report.clip_usd=20").unwrap().report.clip_usd, 20.0);
+        assert_eq!(set("report.taker.confirm_ms=500").unwrap().report.taker.confirm_ms, 500);
+        assert!(set("report.clip=20").is_err() && set("report.clip_usd").is_err(), "a key the file has not, no value");
     }
 }

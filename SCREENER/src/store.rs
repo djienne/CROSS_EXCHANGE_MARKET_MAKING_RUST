@@ -117,8 +117,22 @@ pub fn files(dir: &Path, since: Option<&str>, until: Option<&str>) -> Result<Vec
 
 /// A data file's lines, streamed. A frame cut short ends it.
 pub fn read(path: &Path) -> Result<impl Iterator<Item = String>> {
-    let decoder = zstd::stream::read::Decoder::new(File::open(path).with_context(|| format!("opening {}", path.display()))?)?;
-    Ok(BufReader::new(decoder).lines().map_while(|line| line.ok()))
+    Ok(reader(path)?.lines().map_while(|line| line.ok()))
+}
+
+/// `f` on each of `read`'s lines, all in one buffer: a day holds ~40 M lines.
+pub fn each(path: &Path, mut f: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    let (mut reader, mut line) = (reader(path)?, String::new());
+    while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+        f(line.trim_end_matches(['\r', '\n']))?;
+        line.clear();
+    }
+    Ok(())
+}
+
+fn reader(path: &Path) -> Result<impl BufRead> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    Ok(BufReader::with_capacity(1 << 17, zstd::stream::read::Decoder::new(file)?))
 }
 
 #[cfg(test)]
@@ -144,6 +158,9 @@ mod tests {
         let frame = zstd::bulk::compress(b"T\t3\tHYPE\n", LEVEL).unwrap();
         file.write_all(&frame[..frame.len() / 2]).unwrap();
         assert_eq!(lines(&path), ["P\t{}", "B\t1\tHYPE", "T\t2\tHYPE"]);
+        let mut same = Vec::new();
+        each(&path, |line| { same.push(line.to_string()); Ok(()) }).unwrap();
+        assert_eq!(same, lines(&path));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
