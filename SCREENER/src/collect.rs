@@ -982,7 +982,8 @@ mod tests {
         assert_eq!(c.pairs[0].l.bid, 0.1);
         assert_eq!(c.pairs[1].l.bid, 0.1);
         assert_eq!(c.pairs[2].l.bid, 100.0);
-        assert_eq!(c.pairs[1].l.top_usd(), c.pairs[2].l.top_usd());
+        let usd = |b: Bbo| b.bid * b.bid_size;
+        assert_eq!(usd(c.pairs[1].l), usd(c.pairs[2].l));
         let hi = markets.iter().position(|m| m.venue == Venue::Hyperliquid).unwrap();
         deliver(&mut c, 2, Event::Trade { pair: hi, venue: Leg::Left, price: 100.0, size: 2.0, buy: true, stamp: 0 }, &destinations, &mut |_| {});
         assert_eq!((c.pairs[1].summary.l_usd, c.pairs[2].summary.l_usd), (200.0, 200.0));

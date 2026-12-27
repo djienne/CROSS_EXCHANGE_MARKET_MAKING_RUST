@@ -34,11 +34,6 @@ impl Bbo {
         (self.bid + self.ask) / 2.0
     }
 
-    /// The smaller of the two sides' notional.
-    pub fn top_usd(&self) -> f64 {
-        (self.bid * self.bid_size).min(self.ask * self.ask_size)
-    }
-
     /// What the side a market order takes holds, USD.
     pub fn held(&self, buy: bool) -> f64 {
         self.held[buy as usize] as f64
