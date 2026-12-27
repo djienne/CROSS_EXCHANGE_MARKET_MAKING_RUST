@@ -11,7 +11,8 @@
   python vps.py pull [--dry-run]  # copy closed data files home, verify, prune the VPS's old ones
                                   # and the oldest local ones past LOCAL_CAP_BYTES;
                                   # copy the VPS's runs/ (live and dry runs) to LIGHTER_ASTER_BOT/runs/tokyo/
-                                  # then the day's coin review (coin_select.py)
+                                  # then the day's coin review (coin_select.py) and the screener against
+                                  # the live trades (screener_summary.py --live)
   python vps.py live creds|start|stop|logs|status  # the live bot, its own unit apart from the dry runs
   python vps.py live switch COIN  # REAL ORDERS: stop it, close its pair, restart it on COIN-LH
 
@@ -740,8 +741,9 @@ def main():
         else:
             sys.exit(1)
         if "--dry-run" not in sys.argv[2:]:
-            # Its failure is its own: the data is home.
+            # Their failure is their own: the data is home.
             subprocess.run([sys.executable, str(ROOT / "coin_select.py")])
+            subprocess.run([sys.executable, str(ROOT / "screener_summary.py"), "--live"])
     elif cmd == "logs":
         n = sys.argv[2] if len(sys.argv) > 2 else "50"
         market = sys.argv[3].upper() if len(sys.argv) > 3 else "HYPE"

@@ -60,10 +60,9 @@ pub struct Args {
     #[arg(long)]
     json: bool,
     /// Scores the pairs in N passes over the files, each holding 1/N of them: the same report (each
-    /// pair is scored on its own), N times the read time, less memory (10-17 at N=3: 0.67 GB, not
-    /// 1.36). 12-18/10 (~236 M lines) went over 16 GB in one pass.
-    #[arg(long, default_value_t = 1)]
-    pair_groups: u64,
+    /// pair is scored on its own), N times the read time, less memory. Default: enough for `PASS_BYTES`.
+    #[arg(long)]
+    pair_groups: Option<u64>,
     /// Only the pairs whose name starts with this: L-H:, or L-H:CASHCAT.
     #[arg(long, default_value = "")]
     pairs: String,
@@ -122,10 +121,10 @@ fn venue_book(states: &[State], i: usize, leg: Leg, t: i64) -> Option<Bbo> {
 const PRIOR_MOVE_MS: i64 = 1_500;
 
 /// As the bot's `prior_move_bps`: the larger move toward the gap, bps, of the two touches it trades
-/// over the window before `states[i]` (its pre-roll: every state of it is recorded).
-fn prior_move_bps(states: &[State], i: usize, buy_left: bool) -> f64 {
+/// over the window before `t`, `states[i]` in force (its pre-roll: every state of it is recorded).
+fn prior_move_bps(states: &[State], i: usize, t: i64, buy_left: bool) -> f64 {
     let now = &states[i];
-    let from = states.partition_point(|s| s.t <= now.t - PRIOR_MOVE_MS).saturating_sub(1).min(i);
+    let from = states.partition_point(|s| s.t <= t - PRIOR_MOVE_MS).saturating_sub(1).min(i);
     let Some(old) = states[from..=i].iter().find(|s| s.a.known() && s.l.known()) else { return 0.0 };
     let bps = |new: f64, old: f64| (new - old) / old * 1e4;
     if buy_left { (-bps(now.a.ask, old.a.ask)).max(bps(now.l.bid, old.l.bid)) } else { bps(now.a.bid, old.a.bid).max(-bps(now.l.ask, old.l.ask)) }
@@ -365,22 +364,37 @@ fn version(header: &str) -> u64 {
 
 /// The data of the days `--since..=--until`, plus the states of the gate's window before `since`;
 /// with a `group`, only its pairs' series.
-fn load(cfg: &Report, args: &Args, group: Option<(u64, u64)>) -> Result<Data> {
+/// What a pass should hold: the container has 8 GB, and passes are uneven.
+const PASS_BYTES: u64 = 3_000_000_000;
+/// A file's states in memory, times its size (HYPE, 32 days: 9.2 GB for 0.43).
+const EXPANSION: u64 = 21;
+
+/// The files of the days scored and of the gate's window before them, in this version's format.
+fn files(cfg: &Report, args: &Args) -> Result<Vec<PathBuf>> {
+    let history_days = ((cfg.taker.gate_window_hours * 3.6e6) as u64).div_ceil(86_400_000);
+    let first = args.since.as_deref().map(|s| -> Result<String> { Ok((NaiveDate::parse_from_str(s, "%Y-%m-%d")? - Days::new(history_days)).to_string()) }).transpose()?;
+    let all = crate::store::files(&args.data, first.as_deref(), args.until.as_deref())?;
+    let n = all.len();
+    let mut ours = Vec::new();
+    for file in all {
+        if crate::store::read(&file)?.next().is_some_and(|header| version(&header) == VERSION) { ours.push(file); }
+    }
+    if ours.len() < n {
+        eprintln!("{} files in another format, not scored (git 0b3cbda scores the older one)", n - ours.len());
+    }
+    Ok(ours)
+}
+
+fn load(cfg: &Report, args: &Args, files: &[PathBuf], group: Option<(u64, u64)>) -> Result<Data> {
     let history_ms = (cfg.taker.gate_window_hours * 3.6e6) as i64;
-    let history_days = (history_ms as u64).div_ceil(86_400_000);
     let (since, until) = (args.since.as_deref(), args.until.as_deref());
-    let first = since.map(|s| -> Result<String> { Ok((NaiveDate::parse_from_str(s, "%Y-%m-%d")? - Days::new(history_days)).to_string()) }).transpose()?;
     let midnight = |day: &str| -> Result<i64> { Ok(NaiveDate::parse_from_str(day, "%Y-%m-%d")?.and_time(chrono::NaiveTime::MIN).and_utc().timestamp_millis()) };
     let from = since.map(midnight).transpose()?.unwrap_or(i64::MIN);
     let to = until.map(|u| midnight(u).map(|t| t + 86_400_000)).transpose()?.unwrap_or(i64::MAX);
     let empty = || Data { scored: Some((from, to)), history_ms, group, prefix: args.pairs.clone(), taker_only: args.taker_only, ..Data::default() };
-    let days = parallel(&crate::store::files(&args.data, first.as_deref(), until)?, |file| {
+    let days = parallel(files, |file| {
         let mut data = empty();
         let name = file.file_name().unwrap_or_default().to_string_lossy().to_string();
-        if crate::store::read(file)?.next().is_none_or(|header| version(&header) != VERSION) {
-            eprintln!("{name}: another format, not scored (git 0b3cbda scores the older one)");
-            return Ok(empty());
-        }
         crate::store::each(file, |line| data.add(&name, line))?;
         Ok(data)
     })?;
@@ -551,7 +565,7 @@ pub fn simulate_taker(states: &[State], fills: &[State], sim: &TakerSim) -> Take
                 *waited = rules.confirm_ms > 0 && stamp[1] - *since < rules.confirm_ms;
                 trade = !*waited;
             }
-            trade = trade && (rules.max_prior_move_bps <= 0.0 || prior_move_bps(states, i, buy_left) <= rules.max_prior_move_bps);
+            trade = trade && (rules.max_prior_move_bps <= 0.0 || prior_move_bps(states, i, t, buy_left) <= rules.max_prior_move_bps);
             if trade || t - last_sample >= rules.sample_interval_ms {
                 gate.push(t, edge);
                 (last_sample, r.samples) = (t, r.samples + 1);
@@ -766,6 +780,8 @@ pub struct Score {
     pub left_costs: crate::config::Costs,
     pub right_costs: crate::config::Costs,
     pub down_days: f64,
+    /// The first and last 5-minute windows recorded, ms.
+    pub span_ms: (i64, i64),
     /// Days both venues were followed, less a scenario's left-out stall time: the $/day denominator.
     pub days: f64,
     pub left_usd_day: f64,
@@ -881,11 +897,13 @@ fn score(cfg: &Report, latency: f64, pair: &Pair, series: &Series, from: i64, ti
         cfg.xemm.sweep_bps.iter().map(|&req| xemm(maker, req, None)).max_by(|x, y| x.pnl_usd.total_cmp(&y.pnl_usd)).unwrap_or_default()
     };
     let x = &cfg.xemm;
+    let window = |s: Option<&Value>| s.and_then(|s| s["t"].as_i64()).unwrap_or(0);
     let mut s = Score {
         pair: pair.name.clone(),
         left_venue: pair.left.venue, right_venue: pair.right.venue,
         left_costs: left, right_costs: right,
         down_days: sum(&series.summaries, "down") / 86_400.0,
+        span_ms: (window(series.summaries.first()), window(series.summaries.last())),
         days,
         left_usd_day: per_day(sum(&series.summaries, "a_usd")),
         right_usd_day: per_day(sum(&series.summaries, "l_usd")),
@@ -1020,13 +1038,17 @@ pub fn run(cfg: &Report, args: &Args) -> Result<()> {
 /// The scores, best first, the day-to-day rank correlation and the feed delays here, in
 /// `--pair-groups` passes.
 fn rank(cfg: &Report, lighter: &crate::config::LighterTier, args: &Args, timing: Timing) -> Result<(Vec<Score>, Option<f64>, BTreeMap<universe::Venue, Value>)> {
-    ensure!(args.pair_groups >= 1, "--pair-groups must be at least 1");
+    let files = files(cfg, args)?;
+    let bytes = files.iter().map(|f| Ok(std::fs::metadata(f)?.len())).sum::<Result<u64>>()?;
+    // One coin asked for (`--pairs L-H:HYPE`) is one pass.
+    let one = args.pairs.split_once(':').is_some_and(|(_, coin)| !coin.is_empty());
+    let passes = args.pair_groups.unwrap_or(if one { 1 } else { (bytes * EXPANSION).div_ceil(PASS_BYTES).max(1) });
+    ensure!(passes >= 1, "--pair-groups must be at least 1");
     // Across passes only what the ranking needs: per pair, its days and whether both books were
     // known on each (the full summaries of every pass added up: 15 days at 7 passes went over 8 GB).
     let (mut scores, mut up_days, mut ages) = (Vec::new(), BTreeMap::<String, BTreeMap<i64, bool>>::new(), BTreeMap::new());
-    for g in 0..args.pair_groups {
-        let group = (args.pair_groups > 1).then_some((g, args.pair_groups));
-        let data = load(cfg, args, group)?;
+    for g in 0..passes {
+        let data = load(cfg, args, &files, (passes > 1).then_some((g, passes)))?;
         for (file, rec) in data.recordings.iter().filter(|_| g == 0) {
             rec.check(cfg, lighter, args.latency, &data.pairs).with_context(|| format!("{file}: these settings would trade on moments it did not record"))?;
         }
@@ -1114,7 +1136,7 @@ mod tests {
     use crate::universe::{Market, Venue};
 
     fn args(dir: &Path, pair_groups: u64) -> Args {
-        Args { data: dir.into(), since: None, until: None, lighter: None, latency: 1.0, scenario: None, json: true, pair_groups, pairs: String::new(), taker_only: false }
+        Args { data: dir.into(), since: None, until: None, lighter: None, latency: 1.0, scenario: None, json: true, pair_groups: Some(pair_groups), pairs: String::new(), taker_only: false }
     }
 
     fn cfg() -> Report {
@@ -1317,6 +1339,8 @@ mod tests {
         };
         let later = [held[0], at(1_300, gap, 250), at(1_500, gap, 250)];
         assert_eq!((jump(13.0, &later), jump(11.0, &later)), (Some(0), Some(1_500)));
+        // Also when nothing changes meanwhile: the bot looks again every 250 ms, from its clock.
+        assert_eq!(jump(11.0, &[held[0], at(1_300, gap, 250), at(1_700, none, 250)]), Some(1_550));
     }
 
     #[test]
@@ -1590,7 +1614,8 @@ mod tests {
         file("2026-10-10T120000Z.screen.zst", &[r#"P	{"version":4}"#.to_string()], &[DAY - 40_000_000]);
         file("2026-10-11T000000Z.screen.zst", &head, &[DAY - 1, DAY, DAY + 43_200_000, DAY + 86_400_000 + 6_000]);
         let day = || Some("2026-10-11".to_string());
-        let data = load(&cfg(), &Args { since: day(), until: day(), ..args(&dir, 1) }, None).unwrap();
+        let args = Args { since: day(), until: day(), ..args(&dir, 1) };
+        let data = load(&cfg(), &args, &files(&cfg(), &args).unwrap(), None).unwrap();
         let x = &data.series["A-L:X"];
         // Its day, after the 72 h the gate's samples come from.
         assert_eq!(x.states.iter().map(|s| s.t).collect::<Vec<_>>(), [DAY - 43_200_000, DAY - 1, DAY, DAY + 43_200_000]);

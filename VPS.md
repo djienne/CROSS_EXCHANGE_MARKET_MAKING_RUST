@@ -19,7 +19,7 @@ Disk use is ~0.5 GB/day (measured 2026-10-12 to 10-24), ~25 days of slack on the
 pull happens:
 
 - the tape 0.15-0.23 GB/day;
-- the screener: ~13 MB/day for HYPE, one of its busiest coins of ~75 (format of 2026-12-27);
+- the screener ~0.12 GB/day (its first 10 minutes in the format of 2026-12-27);
 - the dry runs' logs in `runs/dry-run` (journals, book sanity, diagnostics, equity) ~75 MB/day
   for the three HYPE markets together (1 GB in 13.7 days to 2026-10-24, mostly HYPE's journal);
 - the live bot's `runs/` ~2 MB/day (11 MB of equity log in 6.7 days to 2026-11-02), never

@@ -32,14 +32,15 @@ Checked on 2026-12-27 on data already recorded (times matched within 2 s, same d
 | Check | Real or dry run | Screener |
 |---|---|---|
 | CASHCAT live, 2026-10-27 to 12-25: the bot's own edge samples through the screener's rules | 247 trades, 17.65 bps expected | 282 trades, 17.68 bps; 78% of the real trades found, daily count correlation 0.98 |
-| HYPE-LH dry run, 2026-11-30 to 12-26: the raw tapes through `backfill` and `report` | 711 trades, 12.41 bps expected, 0.03 realized, -$4.01 | 733 trades, 12.32 bps, 0.75 realized, -$3.58; 59% found within 2 s, 71% within 60 s; daily correlation 0.88 (trades), 0.90 ($) |
+| HYPE-LH dry run, 2026-11-30 to 12-26: the raw tapes through `backfill` and `report` | 710 trades, 12.41 bps expected, 0.03 realized, -$4.01 | 708 trades, 12.23 bps, 0.71 realized, -$3.50; 58% found within 2 s, 70% within 60 s; daily correlation 0.89 (trades), 0.90 ($) |
 
 - The first line tests the decisions only: no continuous CASHCAT book was recorded before
   2026-12-26. The live trades kept 11.7 of their 17.7 bps.
-- The second tests everything, from raw books to dollars. A gate at the 90th percentile picks peaks,
+- The second tests everything, from raw books to dollars, less the 10 h of 12-05 when the dry run
+  was halted (59 more screener trades). A gate at the 90th percentile picks peaks,
   so two feeds a few ms apart do not always pick the same one: the dry-run twin of CASHCAT finds 64%
   of the live bot's trades. The 0.7 bps the screener keeps more come mostly from the Hyperliquid leg:
-  the dry run prices it 50 to 150 ms later than the fill time it states. The median difference is 0.
+  the dry run fills it as if 50 to 150 ms after the time it states. The median difference is 0.
 - On the 15 real CASHCAT trades whose books were recorded, the fill model is 1.6 bps a trade too kind
   on average, and each leg is exact at the median.
 
@@ -54,14 +55,15 @@ docker compose run --rm screener universe                              # today's
 docker compose run --rm -v <tapes>:/tape:ro screener backfill --coin HYPE=24 --out /app/data/hype /tape/<file>...
 ```
 
-`python screener_summary.py` runs the first one on the VPS's recording. `backfill` puts the bot's raw
+`python screener_summary.py` runs the first one on the VPS's recording; with `--live`, it compares
+the screener's CASHCAT trades with the live bot's, as `vps.py pull` does daily (`data-tokyo/pull.log`). `backfill` puts the bot's raw
 tapes through the recorder, the check of the table's second line.
 
 `report` is its own service (profile `report`, never started by `up`). It reads the files and scores
 the pairs on as many threads as its container has CPUs (4), and holds the scored days in memory.
 On 2026-12-27, 10 days of HYPE, one of the busiest coins, took 6 s and 2 GB; 32 days, 17 s and 9 GB.
-`--pair-groups N` reads the files N times, scoring 1/N of the pairs each time: the same report
-with less memory.
+For many pairs it reads the files several times, scoring a share of the pairs each time, to stay
+under 8 GB (`--pair-groups` sets how many): the same report.
 
 ## Reading the report
 
@@ -85,7 +87,7 @@ with less memory.
   larger the order, the kinder the result.
 - **20 levels, 5 on Hyperliquid.** Depth past them is unknown, so an order that would need it is cut
   or skipped, as in the bot.
-- **No funding.** `coin_select.py` (../VPS.md, "Coin review") adds it. It can outweigh the trades:
+- **No funding,** neither its cost nor the bot's `funding_guard`. `coin_select.py` (../VPS.md, "Coin review") adds it. It can outweigh the trades:
   from 2026-12-12 to 12-26 the live CASHCAT pair paid ~$0.68 net against $0.11 of trades.
 - **Position cap.** The live bot's follows its free margin; the report's is constant
   (`max_position_usd`).

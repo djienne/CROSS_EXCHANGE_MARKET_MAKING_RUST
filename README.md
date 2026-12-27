@@ -92,6 +92,7 @@ Run them from the repository root.
 ```bash
 python3 dryrun_summary.py                       # every dry-run market on one screen
 python3 screener_summary.py --top 10            # the screener's ranking; --since/--until/--lighter/--latency pass through
+python3 screener_summary.py --live              # its trades against the live bot's, on the recorded days
 python3 combined_pnl.py --market HYPE --since 2026-06-23T16:00:00Z   # add --json for JSON
 python3 trade_history.py --market HYPE          # database: runs/trade_history.sqlite
 python3 combined_pnl.py --market HYPE --dry-run
