@@ -811,7 +811,7 @@ impl LighterExchange {
     /// Sets `market` to 1x cross. For a command alone on the key: a refusal leaves its nonce unrepaired.
     pub(crate) async fn set_1x_cross(&self, market: &MarketId) -> Result<()> {
         let tx = self.signer.sign_1x_cross(self.wire(market)?.market_index, self.nonce.next(), self.api_key_index)?;
-        let sent = self.send_signed(tx).await;
+        let sent = self.tx_ws.send_one(tx.tx_type, &tx.tx_info).await;
         anyhow::ensure!(sent.status == TxSendStatus::Ok, "Lighter update-leverage: {:?} code={} {}", sent.status, sent.code, sent.message);
         Ok(())
     }

@@ -212,6 +212,24 @@ impl TxWebSocket {
     }
 
     pub async fn send_batch(&self, tx_types: &[u8], tx_infos: &[String]) -> TxSendResult {
+        self.send(serde_json::json!({
+            "type": "jsonapi/sendtxbatch",
+            "data": {
+                "tx_types": serde_json::to_string(tx_types).expect("serialize tx types"),
+                "tx_infos": serde_json::to_string(tx_infos).expect("serialize signed tx strings"),
+            }
+        }).to_string()).await
+    }
+
+    /// For a type the batch refuses (update-leverage: code 21505, 2026-12-27).
+    pub async fn send_one(&self, tx_type: u8, tx_info: &str) -> TxSendResult {
+        match single_frame(tx_type, tx_info) {
+            Ok(frame) => self.send(frame).await,
+            Err(_) => TxSendResult::not_sent("signed tx is not JSON"),
+        }
+    }
+
+    async fn send(&self, frame: String) -> TxSendResult {
         if !self.is_ready() {
             self.request_reconnect();
             return TxSendResult::not_sent("transport_not_ready");
@@ -224,13 +242,6 @@ impl TxWebSocket {
             self.request_reconnect();
             return TxSendResult::not_sent("transport_not_ready");
         };
-        let frame = serde_json::json!({
-            "type": "jsonapi/sendtxbatch",
-            "data": {
-                "tx_types": serde_json::to_string(tx_types).expect("serialize tx types"),
-                "tx_infos": serde_json::to_string(tx_infos).expect("serialize signed tx strings"),
-            }
-        }).to_string();
         while conn.resp_rx.try_recv().is_ok() {}
         {
             // The pinger/reader hold this only for bounded writes.
@@ -264,6 +275,12 @@ impl TxWebSocket {
             }
         }
     }
+}
+
+/// Unlike a batch's, its fields are plain JSON, not strings of it.
+fn single_frame(tx_type: u8, tx_info: &str) -> serde_json::Result<String> {
+    let tx_info: Value = serde_json::from_str(tx_info)?;
+    Ok(serde_json::json!({"type": "jsonapi/sendtx", "data": {"tx_type": tx_type, "tx_info": tx_info}}).to_string())
 }
 
 async fn recv_loop(
@@ -469,6 +486,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         server.abort();
+    }
+
+    #[test]
+    fn a_single_tx_is_sent_as_plain_json() {
+        let frame: Value = serde_json::from_str(&single_frame(20, r#"{"MarketIndex":104,"Sig":"x"}"#).unwrap()).unwrap();
+        assert_eq!(frame, serde_json::json!({"type": "jsonapi/sendtx", "data": {"tx_type": 20, "tx_info": {"MarketIndex": 104, "Sig": "x"}}}));
+        assert!(single_frame(20, "signed-tx").is_err());
     }
 
     #[test]
