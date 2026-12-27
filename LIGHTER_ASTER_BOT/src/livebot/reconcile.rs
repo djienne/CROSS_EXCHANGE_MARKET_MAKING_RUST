@@ -716,51 +716,18 @@ mod tests {
     }
 
     #[test]
-    fn fold_hl_unrealized_long_gain() {
-        let positions = vec![hl_pos("HYPE", "1.17", "40")];
-        let marks = HashMap::from([(MarketId("HYPE".to_string()), "47.27".parse().unwrap())]);
-        let (upnl, marked) = fold_hl_unrealized(&positions, &marks);
-        assert_eq!(upnl, "8.5059".parse().unwrap());
-        assert!(marked);
-    }
-
-    #[test]
-    fn fold_hl_unrealized_short_position_sign() {
-        let positions = vec![hl_pos("HYPE", "-2", "40")];
-        let marks = HashMap::from([(MarketId("HYPE".to_string()), "44".parse().unwrap())]);
-        let (upnl, marked) = fold_hl_unrealized(&positions, &marks);
-        assert_eq!(upnl, "-8".parse().unwrap());
-        assert!(marked);
-    }
-
-    #[test]
-    fn fold_hl_unrealized_missing_mark_unmarks_and_zeroes() {
-        let positions = vec![hl_pos("HYPE", "1.17", "40")];
-        let (upnl, marked) = fold_hl_unrealized(&positions, &HashMap::new());
-        assert_eq!(upnl, Decimal::ZERO);
-        assert!(!marked);
-    }
-
-    #[test]
-    fn fold_hl_unrealized_zero_entry_unmarks() {
-        // entry_px == 0 is the "venue omitted avg_entry_price" sentinel; computing with it
-        // would count the full notional as uPnL.
-        let positions = vec![hl_pos("HYPE", "1.17", "0")];
-        let marks = HashMap::from([(MarketId("HYPE".to_string()), "44".parse().unwrap())]);
-        let (upnl, marked) = fold_hl_unrealized(&positions, &marks);
-        assert_eq!(upnl, Decimal::ZERO);
-        assert!(!marked);
-    }
-
-    #[test]
-    fn fold_hl_unrealized_flat_positions_marked_true() {
-        let (upnl, marked) = fold_hl_unrealized(&[], &HashMap::new());
-        assert_eq!(upnl, Decimal::ZERO);
-        assert!(marked);
-        // Zero-qty rows are ignored, not treated as unmarked.
-        let positions = vec![hl_pos("HYPE", "0", "40")];
-        let (upnl, marked) = fold_hl_unrealized(&positions, &HashMap::new());
-        assert_eq!(upnl, Decimal::ZERO);
-        assert!(marked);
+    fn fold_hl_unrealized_signs_the_gain_and_flags_what_it_cannot_mark() {
+        for (qty, entry, mark, upnl, marked) in [
+            ("1.17", "40", Some("47.27"), "8.5059", true),
+            ("-2", "40", Some("44"), "-8", true),
+            ("1.17", "40", None, "0", false),
+            // entry_px == 0: the venue omitted avg_entry_price; it would count the full notional.
+            ("1.17", "0", Some("44"), "0", false),
+            ("0", "40", None, "0", true),
+        ] {
+            let marks: HashMap<_, _> = mark.map(|m| (MarketId("HYPE".to_string()), m.parse().unwrap())).into_iter().collect();
+            assert_eq!(fold_hl_unrealized(&[hl_pos("HYPE", qty, entry)], &marks), (upnl.parse().unwrap(), marked), "{qty} from {entry} at {mark:?}");
+        }
+        assert_eq!(fold_hl_unrealized(&[], &HashMap::new()), (Decimal::ZERO, true));
     }
 }

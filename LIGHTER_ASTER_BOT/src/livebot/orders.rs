@@ -465,18 +465,6 @@ mod tests {
     }
 
     #[test]
-    fn client_ids_increment_per_side() {
-        let mut m = mgr();
-        let a = m.next_client_id(&"BTC".into(), Side::Buy).unwrap();
-        let b = m.next_client_id(&"BTC".into(), Side::Buy).unwrap();
-        let c = m.next_client_id(&"BTC".into(), Side::Sell).unwrap();
-        assert_ne!(a, b); // epoch bumped
-        assert_ne!(a, c); // different side
-        assert!(a.contains("-B-"));
-        assert!(c.contains("-S-"));
-    }
-
-    #[test]
     fn is_own_client_id_matches_session_prefix_only() {
         let mut m = mgr(); // session "sess01"
         let own = m.next_client_id(&"BTC".into(), Side::Buy).unwrap();

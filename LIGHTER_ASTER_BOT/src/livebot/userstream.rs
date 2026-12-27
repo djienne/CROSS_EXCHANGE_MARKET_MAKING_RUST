@@ -423,16 +423,13 @@ mod tests {
     }
 
     #[test]
-    fn ignores_non_trade_updates() {
-        // A NEW ack (x=="NEW") is not a fill.
-        let text = r#"{"e":"ORDER_TRADE_UPDATE","E":1,"o":{"s":"HYPEUSDT","S":"BUY","x":"NEW","X":"NEW","i":1,"l":"0","z":"0","t":0}}"#;
-        assert!(parse_order_trade_update(text, &map()).is_none());
-    }
-
-    #[test]
-    fn ignores_unknown_symbol() {
-        let text = r#"{"e":"ORDER_TRADE_UPDATE","E":1,"o":{"s":"DOGEUSDT","S":"SELL","x":"TRADE","i":1,"l":"1","z":"1","L":"0.1","t":5}}"#;
-        assert!(parse_order_trade_update(text, &map()).is_none());
+    fn ignores_non_trades_and_unknown_symbols() {
+        for text in [
+            r#"{"e":"ORDER_TRADE_UPDATE","E":1,"o":{"s":"HYPEUSDT","S":"BUY","x":"NEW","X":"NEW","i":1,"l":"0","z":"0","t":0}}"#,
+            r#"{"e":"ORDER_TRADE_UPDATE","E":1,"o":{"s":"DOGEUSDT","S":"SELL","x":"TRADE","i":1,"l":"1","z":"1","L":"0.1","t":5}}"#,
+        ] {
+            assert!(parse_order_trade_update(text, &map()).is_none(), "{text}");
+        }
     }
 
     #[test]

@@ -107,89 +107,25 @@ mod tests {
     }
 
     #[test]
-    fn missing_bbo_cancels() {
-        let aster = hot(&[], &[(dec!(101), dec!(1))], 0);
-        let hl = hot(&[(dec!(100), dec!(1))], &[(dec!(101), dec!(1))], 0);
-        assert_eq!(
-            hot_precheck_side(&aster, &hl, Side::Buy, None, 0, &pcfg()),
-            HotPrecheck::CancelFast("missing_bbo"),
-        );
-    }
-
-    #[test]
-    fn crossed_cancels() {
-        let aster = hot(&[(dec!(101), dec!(1))], &[(dec!(100), dec!(1))], 0);
-        let hl = hot(&[(dec!(100), dec!(1))], &[(dec!(101), dec!(1))], 0);
-        assert_eq!(
-            hot_precheck_side(&aster, &hl, Side::Buy, Some(HotCurrentOrder { px_ticks: 1000 }), 0, &pcfg()),
-            HotPrecheck::CancelFast("crossed"),
-        );
-    }
-
-    #[test]
-    fn stale_aster_cancels() {
-        let now_ns = 10_000_000_000i64;
-        let aster = hot(&[(dec!(100), dec!(1))], &[(dec!(101), dec!(1))], 0);
-        let hl = hot(&[(dec!(100), dec!(1))], &[(dec!(101), dec!(1))], now_ns);
-        assert_eq!(
-            hot_precheck_side(&aster, &hl, Side::Buy, Some(HotCurrentOrder { px_ticks: 1000 }), now_ns, &pcfg()),
-            HotPrecheck::CancelFast("stale_aster"),
-        );
-    }
-
-    #[test]
-    fn stale_hl_cancels() {
-        let now_ns = 10_000_000_000i64;
-        let aster = hot(&[(dec!(100), dec!(1))], &[(dec!(101), dec!(1))], now_ns);
-        let hl = hot(&[(dec!(100), dec!(1))], &[(dec!(101), dec!(1))], 0);
-        assert_eq!(
-            hot_precheck_side(&aster, &hl, Side::Buy, Some(HotCurrentOrder { px_ticks: 1000 }), now_ns, &pcfg()),
-            HotPrecheck::CancelFast("stale_hl"),
-        );
-    }
-
-    #[test]
-    fn no_current_order_needs_exact() {
-        let now_ns = 100;
-        let aster = hot(&[(dec!(100), dec!(1))], &[(dec!(101), dec!(1))], now_ns);
-        let hl = hot(&[(dec!(100), dec!(1))], &[(dec!(101), dec!(1))], now_ns);
-        assert_eq!(
-            hot_precheck_side(&aster, &hl, Side::Buy, None, now_ns, &pcfg()),
-            HotPrecheck::NeedExactQuote,
-        );
-    }
-
-    #[test]
-    fn would_cross_postonly_cancels_buy() {
-        let now_ns = 100;
-        let aster = hot(&[(dec!(100), dec!(1))], &[(dec!(100.1), dec!(1))], now_ns);
-        let hl = hot(&[(dec!(100), dec!(1))], &[(dec!(101), dec!(1))], now_ns);
-        assert_eq!(
-            hot_precheck_side(&aster, &hl, Side::Buy, Some(HotCurrentOrder { px_ticks: 1001 }), now_ns, &pcfg()),
-            HotPrecheck::CancelFast("would_cross_postonly"),
-        );
-    }
-
-    #[test]
-    fn would_cross_postonly_cancels_sell() {
-        let now_ns = 100;
-        let aster = hot(&[(dec!(100), dec!(1))], &[(dec!(100.1), dec!(1))], now_ns);
-        let hl = hot(&[(dec!(100), dec!(1))], &[(dec!(101), dec!(1))], now_ns);
-        assert_eq!(
-            hot_precheck_side(&aster, &hl, Side::Sell, Some(HotCurrentOrder { px_ticks: 1000 }), now_ns, &pcfg()),
-            HotPrecheck::CancelFast("would_cross_postonly"),
-        );
-    }
-
-    #[test]
-    fn non_crossing_resting_order_never_fast_holds() {
-        // One tick below the Aster ask is the closest non-crossing bid: still defers to the exact engine.
-        let now_ns = 100;
-        let aster = hot(&[(dec!(100), dec!(1))], &[(dec!(100.1), dec!(1))], now_ns);
-        let hl = hot(&[(dec!(99.9), dec!(1))], &[(dec!(100.1), dec!(1))], now_ns);
-        assert_eq!(
-            hot_precheck_side(&aster, &hl, Side::Buy, Some(HotCurrentOrder { px_ticks: 1000 }), now_ns, &pcfg()),
-            HotPrecheck::NeedExactQuote,
-        );
+    fn only_a_book_or_an_order_plainly_wrong_is_cancelled_without_the_exact_quote() {
+        let level = |px: Decimal| vec![(px, dec!(1))];
+        let hl = level(dec!(100));
+        let late = 10_000_000_000i64;
+        // Aster's bid and ask, both books' receive times, now, the resting order, the verdict.
+        for (bid, ask, aster_ns, hl_ns, now_ns, side, resting, expected) in [
+            (vec![], level(dec!(101)), 0, 0, 0, Side::Buy, None, HotPrecheck::CancelFast("missing_bbo")),
+            (level(dec!(101)), level(dec!(100)), 0, 0, 0, Side::Buy, Some(1000), HotPrecheck::CancelFast("crossed")),
+            (level(dec!(100)), level(dec!(101)), 0, late, late, Side::Buy, Some(1000), HotPrecheck::CancelFast("stale_aster")),
+            (level(dec!(100)), level(dec!(101)), late, 0, late, Side::Buy, Some(1000), HotPrecheck::CancelFast("stale_hl")),
+            (level(dec!(100)), level(dec!(101)), 100, 100, 100, Side::Buy, None, HotPrecheck::NeedExactQuote),
+            (level(dec!(100)), level(dec!(100.1)), 100, 100, 100, Side::Buy, Some(1001), HotPrecheck::CancelFast("would_cross_postonly")),
+            (level(dec!(100)), level(dec!(100.1)), 100, 100, 100, Side::Sell, Some(1000), HotPrecheck::CancelFast("would_cross_postonly")),
+            // One tick below the ask is the closest bid that does not cross.
+            (level(dec!(100)), level(dec!(100.1)), 100, 100, 100, Side::Buy, Some(1000), HotPrecheck::NeedExactQuote),
+        ] {
+            let (aster, hl) = (hot(&bid, &ask, aster_ns), hot(&hl, &level(dec!(101)), hl_ns));
+            let resting = resting.map(|px_ticks| HotCurrentOrder { px_ticks });
+            assert_eq!(hot_precheck_side(&aster, &hl, side, resting, now_ns, &pcfg()), expected);
+        }
     }
 }

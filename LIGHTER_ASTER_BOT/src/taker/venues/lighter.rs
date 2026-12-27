@@ -1843,7 +1843,7 @@ mod tests {
                     "begin_nonce":100,
                     "nonce":101,
                     "bids":[{"price":"10.00","size":"0"}],
-                    "asks":[{"price":"10.05","size":"3.00"}]
+                    "asks":[{"price":"10.05","size":"0.75"}]
                 }
             }"#,
         )
@@ -1856,7 +1856,7 @@ mod tests {
         assert!(book.apply(&remove_bid));
         let out = book.to_order_book().unwrap();
         assert!(out.best_bid().is_none());
-        assert_eq!(out.best_ask().unwrap().px, Decimal::new(1005, 2));
+        assert_eq!((out.asks.len(), out.best_ask().unwrap().px), (2, Decimal::new(1005, 2)));
     }
 
     #[test]
@@ -1983,86 +1983,6 @@ mod tests {
     }
 
     #[test]
-    fn lighter_book_rejects_offset_gap_without_nonce() {
-        let initial: OrderBookMsgRef<'_> = serde_json::from_str(
-            r#"{
-                "type":"subscribed/order_book",
-                "offset":100,
-                "order_book":{
-                    "bids":[{"price":"10.00","size":"2.50"}],
-                    "asks":[{"price":"10.10","size":"1.25"}]
-                }
-            }"#,
-        )
-        .unwrap();
-        let gap: OrderBookMsgRef<'_> = serde_json::from_str(
-            r#"{
-                "type":"update/order_book",
-                "offset":102,
-                "order_book":{
-                    "bids":[{"price":"10.01","size":"2.00"}],
-                    "asks":[]
-                }
-            }"#,
-        )
-        .unwrap();
-        let mut book = LighterBook::default();
-        assert!(book.apply(&initial));
-        assert!(!book.apply(&gap));
-    }
-
-    #[test]
-    fn lighter_book_rejects_delta_without_sequence_metadata() {
-        let initial: OrderBookMsgRef<'_> = serde_json::from_str(
-            r#"{
-                "type":"subscribed/order_book",
-                "order_book":{
-                    "bids":[{"price":"10.00","size":"2.50"}],
-                    "asks":[{"price":"10.10","size":"1.25"}]
-                }
-            }"#,
-        )
-        .unwrap();
-        let unsequenced: OrderBookMsgRef<'_> = serde_json::from_str(
-            r#"{
-                "type":"update/order_book",
-                "order_book":{
-                    "bids":[{"price":"10.01","size":"2.00"}],
-                    "asks":[]
-                }
-            }"#,
-        )
-        .unwrap();
-        let mut book = LighterBook::default();
-        assert!(book.apply(&initial));
-        assert!(!book.apply(&unsequenced));
-    }
-
-    #[test]
-    fn lighter_book_publishes_multiple_depth_levels() {
-        let initial: OrderBookMsgRef<'_> = serde_json::from_str(
-            r#"{
-                "type":"subscribed/order_book",
-                "order_book":{
-                    "nonce":100,
-                    "bids":[{"price":"10.00","size":"2.50"},{"price":"9.95","size":"1.00"}],
-                    "asks":[{"price":"10.10","size":"1.25"},{"price":"10.15","size":"2.00"}]
-                }
-            }"#,
-        )
-        .unwrap();
-        let mut book = LighterBook::default();
-        assert!(book.apply(&initial));
-        let out = book.to_order_book().unwrap();
-        assert_eq!(out.bids.len(), 2);
-        assert_eq!(out.asks.len(), 2);
-        assert_eq!(out.bids[0].px, Decimal::new(1000, 2));
-        assert_eq!(out.bids[1].px, Decimal::new(995, 2));
-        assert_eq!(out.asks[0].px, Decimal::new(1010, 2));
-        assert_eq!(out.asks[1].px, Decimal::new(1015, 2));
-    }
-
-    #[test]
     fn signed_position_payload_uses_decimal_not_float() {
         let position = crate::lighter::messages::PositionPayload {
             position: Some("0.8499999999999999777955395072".to_string()),
@@ -2141,50 +2061,20 @@ mod tests {
     }
 
     #[test]
-    fn account_root_malformed_envelope_is_error() {
-        // "accounts" present but not a non-empty array: malformed payload, not the
-        // legacy flat shape — reading it as legacy would fabricate a flat/zero account.
-        assert!(account_root(&serde_json::json!({"accounts": []})).is_err());
-        assert!(account_root(&serde_json::json!({"accounts": "oops"})).is_err());
-        assert!(account_root(&serde_json::json!({"accounts": null})).is_err());
-    }
-
-    #[test]
-    fn account_root_absent_accounts_key_is_legacy_shape() {
-        let raw = serde_json::json!({"available_capital": "10.5"});
-        let account = account_root(&raw).unwrap();
-        assert_eq!(
-            account_available_usdc(account).unwrap(),
-            "10.5".parse::<Decimal>().unwrap()
-        );
-    }
-
-    #[test]
-    fn account_position_qty_missing_positions_array_means_flat() {
-        assert_eq!(
-            account_position_qty(&serde_json::json!({}), 24).unwrap(),
-            Decimal::ZERO
-        );
-    }
-
-    #[test]
-    fn account_position_qty_unparseable_matched_position_is_error() {
-        let account = serde_json::json!({
-            "positions": [
-                {"market_id": 24, "position": "garbage", "sign": 1}
-            ]
-        });
-        assert!(account_position_qty(&account, 24).is_err());
-        // Other markets are unaffected by the malformed row.
-        assert_eq!(account_position_qty(&account, 23).unwrap(), Decimal::ZERO);
-    }
-
-    #[test]
-    fn account_available_usdc_unparseable_is_error() {
-        assert!(account_available_usdc(&serde_json::json!({})).is_err());
-        assert!(
-            account_available_usdc(&serde_json::json!({"available_capital": "junk"})).is_err()
-        );
+    fn a_malformed_account_is_an_error_never_a_flat_or_empty_one() {
+        use serde_json::json;
+        for envelope in [json!({"accounts": []}), json!({"accounts": "oops"}), json!({"accounts": null})] {
+            assert!(account_root(&envelope).is_err(), "{envelope}");
+        }
+        for account in [json!({}), json!({"available_capital": "junk"})] {
+            assert!(account_available_usdc(&account).is_err(), "{account}");
+        }
+        let garbage = json!({"positions": [{"market_id": 24, "position": "garbage", "sign": 1}]});
+        assert!(account_position_qty(&garbage, 24).is_err());
+        assert_eq!(account_position_qty(&garbage, 23).unwrap(), Decimal::ZERO, "another market's");
+        // Well formed: no envelope (the older shape), and no positions.
+        assert_eq!(account_available_usdc(account_root(&json!({"available_capital": "10.5"})).unwrap()).unwrap(), Decimal::new(105, 1));
+        assert_eq!(account_position_qty(&json!({}), 24).unwrap(), Decimal::ZERO);
     }
 
     #[test]

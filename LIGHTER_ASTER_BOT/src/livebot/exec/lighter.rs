@@ -1700,12 +1700,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_price_rounds_toward_marketability() {
-        assert_eq!(raw_price(dec!(123.451), 2, Side::Buy).unwrap(), 12346);
-        assert_eq!(raw_price(dec!(123.459), 2, Side::Sell).unwrap(), 12345);
-    }
-
-    #[test]
     fn native_plan_builder_enforces_wire_codes_and_directional_rounding() {
         let wire = LighterMarketWire { market_index: 24, symbol: "HYPE".into(), size_decimals: 3, price_decimals: 2 };
         let buy = order_plan(&wire, Side::Buy, dec!(123.451), dec!(0.5019), 91, true, ORDER_TYPE_LIMIT).unwrap();
@@ -2023,55 +2017,5 @@ mod tests {
         .unwrap();
         assert!(feed.apply(24, &stale));
         assert_eq!(feed.order_book(24).and_then(|b| b.mid()), Some(dec!(101)));
-    }
-
-    #[test]
-    fn book_feed_detects_offset_gap_without_nonce() {
-        let feed = BookFeedState::default();
-        let first: OrderBookMsg = serde_json::from_value(serde_json::json!({
-            "type": "subscribed/order_book",
-            "offset": 10,
-            "order_book": {
-                "bids": [{"price": "100", "size": "1"}],
-                "asks": [{"price": "102", "size": "2"}]
-            }
-        }))
-        .unwrap();
-        assert!(feed.apply(24, &first));
-
-        let gap: OrderBookMsg = serde_json::from_value(serde_json::json!({
-            "type": "update/order_book",
-            "offset": 12,
-            "order_book": {
-                "bids": [{"price": "100", "size": "0"}],
-                "asks": []
-            }
-        }))
-        .unwrap();
-        assert!(!feed.apply(24, &gap));
-    }
-
-    #[test]
-    fn book_feed_rejects_delta_without_sequence_metadata() {
-        let feed = BookFeedState::default();
-        let first: OrderBookMsg = serde_json::from_value(serde_json::json!({
-            "type": "subscribed/order_book",
-            "order_book": {
-                "bids": [{"price": "100", "size": "1"}],
-                "asks": [{"price": "102", "size": "2"}]
-            }
-        }))
-        .unwrap();
-        assert!(feed.apply(24, &first));
-
-        let unsequenced: OrderBookMsg = serde_json::from_value(serde_json::json!({
-            "type": "update/order_book",
-            "order_book": {
-                "bids": [{"price": "100", "size": "0"}],
-                "asks": []
-            }
-        }))
-        .unwrap();
-        assert!(!feed.apply(24, &unsequenced));
     }
 }

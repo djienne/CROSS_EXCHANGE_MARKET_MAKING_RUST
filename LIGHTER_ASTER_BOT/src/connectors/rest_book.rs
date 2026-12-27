@@ -221,25 +221,15 @@ mod tests {
     }
 
     #[test]
-    fn agreeing_books_have_near_zero_diff() {
-        let ws = book(dec!(100.0), dec!(100.2));
-        let rest = book(dec!(100.0), dec!(100.2));
-        let c = BookComparison::compute(&ws, &rest, dec!(1));
-        assert_eq!(c.mid_diff_bps, Some(dec!(0)));
-        assert_eq!(c.vwap_diff_bps, Some(dec!(0)));
-        assert!(!c.ws_crossed);
-    }
-
-    #[test]
-    fn diverging_mid_reports_bps() {
+    fn a_diverging_mid_and_a_crossed_book_are_reported() {
         // ws mid 100, rest mid 101 => ~99 bps on both the mid and the VWAP probe.
-        let ws = book(dec!(99.9), dec!(100.1));
         let rest = book(dec!(100.9), dec!(101.1));
-        let c = BookComparison::compute(&ws, &rest, dec!(1));
-        let bps = c.mid_diff_bps.unwrap();
-        assert!((bps - dec!(99.0099)).abs() < dec!(0.01), "bps {bps}");
-        let vbps = c.vwap_diff_bps.unwrap();
-        assert!((vbps - dec!(99.0099)).abs() < dec!(0.01), "vwap_bps {vbps}");
+        let c = BookComparison::compute(&book(dec!(99.9), dec!(100.1)), &rest, dec!(1));
+        for bps in [c.mid_diff_bps.unwrap(), c.vwap_diff_bps.unwrap()] {
+            assert!((bps - dec!(99.0099)).abs() < dec!(0.01), "bps {bps}");
+        }
+        assert!(!c.ws_crossed);
+        assert!(BookComparison::compute(&book(dec!(101), dec!(100)), &rest, dec!(1)).ws_crossed);
     }
 
     #[test]
@@ -263,13 +253,5 @@ mod tests {
         assert_eq!(c.mid_diff_bps, Some(dec!(0)));
         // ...but the buy-side VWAP to fill 10 differs a lot (WS reaches 105, REST 100.3).
         assert!(c.vwap_diff_bps.unwrap() > dec!(100), "vwap_bps {:?}", c.vwap_diff_bps);
-    }
-
-    #[test]
-    fn detects_crossed_ws_book() {
-        let ws = OrderBook::from_levels(vec![(dec!(101), dec!(1))], vec![(dec!(100), dec!(1))], ts(), ts());
-        let rest = book(dec!(100.0), dec!(100.2));
-        let c = BookComparison::compute(&ws, &rest, dec!(1));
-        assert!(c.ws_crossed);
     }
 }

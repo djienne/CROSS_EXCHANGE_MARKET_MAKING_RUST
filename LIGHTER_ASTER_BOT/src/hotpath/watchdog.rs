@@ -183,31 +183,6 @@ mod tests {
         OrderBook::from_levels(vec![(dec!(100), dec!(1))], vec![(dec!(101), dec!(1))], now, now)
     }
 
-    #[test]
-    fn gate_open_close() {
-        let g = TradingGate::new();
-        assert!(g.is_open());
-        g.block();
-        assert!(!g.is_open());
-        g.allow();
-        assert!(g.is_open());
-    }
-
-    #[tokio::test]
-    async fn reconnect_handle_wakes_waiter() {
-        let h = ReconnectHandle::new();
-        let h2 = h.clone();
-        let waiter = tokio::spawn(async move { h2.notify().notified().await });
-        // Give the waiter a moment to park, then request.
-        tokio::task::yield_now().await;
-        h.request();
-        // The waiter resolves (request delivered).
-        tokio::time::timeout(Duration::from_secs(1), waiter)
-            .await
-            .expect("waiter should wake")
-            .unwrap();
-    }
-
     #[tokio::test]
     async fn reconnect_request_is_buffered_when_no_waiter_parked() {
         // The race the notify_one fix closes: request() fires while the reader is NOT
@@ -225,6 +200,7 @@ mod tests {
     fn scan_flags_stale_and_sets_gate() {
         let reg = VenueRegistry::new(&["BTC".into()]);
         let gate = TradingGate::new();
+        assert!(gate.is_open(), "open until the first scan");
         let now_ns = mono_now_ns();
 
         // Nothing published yet => gate closed, but NO reconnect (never-alive cells

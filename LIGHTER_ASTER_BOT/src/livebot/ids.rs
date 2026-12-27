@@ -188,36 +188,12 @@ mod tests {
     }
 
     #[test]
-    fn hedge_cloid_is_deterministic_and_distinct() {
+    fn hedge_cloid_is_deterministic_distinct_and_fits_lighters_index() {
         let c1 = Cloid::hedge("AST-100", "T-7", 500_000);
-        let c2 = Cloid::hedge("AST-100", "T-7", 500_000);
-        let c3 = Cloid::hedge("AST-100", "T-7", 600_000); // different attempt epoch
-        let c4 = Cloid::hedge("AST-101", "T-7", 500_000); // different session
-        assert_eq!(c1, c2, "same (session, market, epoch) must yield the same cloid");
-        assert_ne!(c1, c3);
-        assert_ne!(c1, c4);
-    }
-
-    #[test]
-    fn hedge_cloid_hex_format() {
-        let c = Cloid::hedge("AST-100", "T-7", 500_000);
-        let h = c.to_hex();
-        assert!(h.starts_with("0x"));
-        assert_eq!(h.len(), 34); // 0x + 32 hex
-        assert!(h[2..].chars().all(|ch| ch.is_ascii_hexdigit()));
-        // hex round-trips the bytes
-        let bytes = c.0;
-        assert_eq!(&h[2..4], &format!("{:02x}", bytes[0]));
-    }
-
-    #[test]
-    fn lighter_client_order_index_is_stable_positive_and_in_range() {
-        let c1 = Cloid::hedge("AST-100", "T-7", 500_000);
-        let c2 = Cloid::hedge("AST-100", "T-7", 500_000);
-        let idx = c1.to_lighter_client_order_index();
-        assert_eq!(idx, c2.to_lighter_client_order_index());
-        assert!(idx > 0);
-        assert!(idx <= LIGHTER_MAX_CLIENT_ORDER_INDEX);
+        assert_eq!(c1, Cloid::hedge("AST-100", "T-7", 500_000), "same (session, market, epoch) must yield the same cloid");
+        assert_ne!(c1, Cloid::hedge("AST-100", "T-7", 600_000), "another attempt epoch");
+        assert_ne!(c1, Cloid::hedge("AST-101", "T-7", 500_000), "another session");
+        assert!((1..=LIGHTER_MAX_CLIENT_ORDER_INDEX).contains(&c1.to_lighter_client_order_index()));
     }
 
     #[test]

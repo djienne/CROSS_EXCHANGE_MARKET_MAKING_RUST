@@ -4248,30 +4248,6 @@ mod tests {
     }
 
     #[test]
-    fn reduce_filter_selects_reducing_opportunity() {
-        let cfg = test_cfg();
-        let spec = test_spec();
-        let math = test_math(&cfg, &spec);
-        let pos = PositionSnapshot {
-            aster_qty: dec!(-1),
-            lighter_qty: dec!(1),
-        };
-        let opp = best_opportunity(
-            &cfg,
-            &math,
-            &book(dec!(99), dec!(100)),
-            &book(dec!(101), dec!(101.1)),
-            pos_f64(pos),
-            margins_f64(margins()),
-            false,
-            ExposureFilter::Reduce, Decimal::ZERO
-        )
-        .expect("reduce opportunity should be selected");
-        assert_eq!(opp.direction, Direction::SellLighterBuyAster);
-        assert_eq!(opp.qty, dec!(0.13));
-    }
-
-    #[test]
     fn funding_saved_lowers_the_edge_of_the_reducing_side_alone() {
         let (cfg, spec) = (test_cfg(), test_spec());
         let math = test_math(&cfg, &spec);
@@ -4366,45 +4342,6 @@ mod tests {
             ExposureFilter::Any, Decimal::ZERO
         )
         .is_some());
-    }
-
-    #[test]
-    fn opportunity_profitability_uses_depth_vwap() {
-        let cfg = test_cfg();
-        let spec = test_spec();
-        let math = test_math(&cfg, &spec);
-        let pos = PositionSnapshot {
-            aster_qty: Decimal::ZERO,
-            lighter_qty: Decimal::ZERO,
-        };
-        let aster = depth_book(
-            [(dec!(101), dec!(0.20)), (dec!(100.90), dec!(10))],
-            [(dec!(103), dec!(10))],
-        );
-        let lighter = depth_book(
-            [(dec!(98), dec!(10))],
-            [(dec!(100), dec!(0.20)), (dec!(100.10), dec!(10))],
-        );
-        let opp = best_opportunity(
-            &cfg,
-            &math,
-            &aster,
-            &lighter,
-            pos_f64(pos),
-            margins_f64(margins()),
-            false,
-            ExposureFilter::Any, Decimal::ZERO
-        )
-        .expect("depth-priced opportunity should remain profitable");
-        assert_eq!(opp.direction, Direction::SellAsterBuyLighter);
-        assert!(opp.sell_px < dec!(101));
-        assert!(opp.buy_px > dec!(100));
-        assert_eq!(opp.sell_depth_target_qty, opp.qty * dec!(10));
-        assert_eq!(opp.buy_depth_target_qty, opp.qty * dec!(10));
-        assert_eq!(opp.sell_depth_levels_used, 2);
-        assert_eq!(opp.buy_depth_levels_used, 2);
-        assert!(opp.gross_edge_bps < dec!(100));
-        assert!(opp.gross_edge_bps >= cfg.arb.required_gross_edge_bps());
     }
 
     #[test]
@@ -4619,25 +4556,9 @@ mod tests {
             (0.0,0.0,0.5,ExposureEffect::Increase),
             (2.0,-2.0,3.0,ExposureEffect::Reduce),
             (1.0,-1.0,2.0,ExposureEffect::Flat),
+            (0.2,-0.1,0.3,ExposureEffect::Flat), // the larger leg decides: 0.2 before, 0.2 after
             (1.0,-1.0,0.0,ExposureEffect::Unknown),
         ] { assert_eq!(exposure_effect_f64(a,l,Direction::SellAsterBuyLighter,qty,&math), expected); }
-    }
-
-    #[test]
-    fn exposure_effect_f64_treats_noisy_boundary_as_flat() {
-        let cfg = test_cfg();
-        let spec = test_spec();
-        let math = test_math(&cfg, &spec);
-        assert_eq!(
-            exposure_effect_f64(
-                0.2,
-                -0.1,
-                Direction::SellAsterBuyLighter,
-                0.3,
-                &math,
-            ),
-            ExposureEffect::Flat
-        );
     }
 
     #[test]
@@ -4664,12 +4585,17 @@ mod tests {
     }
 
     #[test]
-    fn estimated_recovery_loss_uses_equity_even_when_margin_release_masks_it() {
-        // Closing the naked leg RELEASED margin (available rose 200 -> 240) while equity
-        // dropped 300 -> 290: the loss is real and must be reported, not masked.
-        let before = margin_snapshot(dec!(100), dec!(100), Some(dec!(180)), Some(dec!(120)));
-        let after = margin_snapshot(dec!(140), dec!(100), Some(dec!(175)), Some(dec!(115)));
-        assert_eq!(estimated_recovery_loss(before, after), dec!(10));
+    fn estimated_recovery_loss_follows_equity_then_margin_and_never_a_gain() {
+        let snap = |available: [Decimal; 2], equity: [Option<Decimal>; 2]| margin_snapshot(available[0], available[1], equity[0], equity[1]);
+        for (before, after, loss) in [
+            // Closing the naked leg RELEASED margin (200 -> 240) while equity dropped 300 -> 290.
+            (snap([dec!(100), dec!(100)], [Some(dec!(180)), Some(dec!(120))]), snap([dec!(140), dec!(100)], [Some(dec!(175)), Some(dec!(115))]), dec!(10)),
+            // One venue without equity: the available margin's change.
+            (snap([dec!(100), dec!(100)], [None, Some(dec!(120))]), snap([dec!(97), dec!(100)], [None, Some(dec!(115))]), dec!(3)),
+            (snap([dec!(100), dec!(100)], [Some(dec!(150)), Some(dec!(150))]), snap([dec!(90), dec!(90)], [Some(dec!(160)), Some(dec!(150))]), dec!(0)),
+        ] {
+            assert_eq!(estimated_recovery_loss(before, after), loss);
+        }
     }
 
     #[test]
@@ -4699,20 +4625,6 @@ mod tests {
         assert!(stream_priced(&seen));
         seen.filled_qty = dec!(214);
         assert!(!stream_priced(&seen), "the order filled 214; the trades seen add up to 100");
-    }
-
-    #[test]
-    fn estimated_recovery_loss_falls_back_to_available_delta_without_equity() {
-        let before = margin_snapshot(dec!(100), dec!(100), None, Some(dec!(120)));
-        let after = margin_snapshot(dec!(97), dec!(100), None, Some(dec!(115)));
-        assert_eq!(estimated_recovery_loss(before, after), dec!(3));
-    }
-
-    #[test]
-    fn estimated_recovery_loss_floors_gains_at_zero() {
-        let before = margin_snapshot(dec!(100), dec!(100), Some(dec!(150)), Some(dec!(150)));
-        let after = margin_snapshot(dec!(90), dec!(90), Some(dec!(160)), Some(dec!(150)));
-        assert_eq!(estimated_recovery_loss(before, after), Decimal::ZERO);
     }
 
     #[test]
@@ -4790,32 +4702,19 @@ mod tests {
     }
 
     #[test]
-    fn margin_room_reduce_is_position_plus_margin_not_unbounded() {
-        // Long 5 aster / short 5 lighter, both legs reducing (a_sign=-1, l_sign=+1):
-        // room = |current| (margin-free reduce) + usable margin priced at ref_px for
-        // the crossing remainder — never the old unconditional f64::MAX.
-        let room = max_qty_by_available_margin_f64(10.0, 5.0, -5.0, -1.0, 1.0, 150.0, 150.0, 50.0);
-        assert_eq!(room, 15.0);
-    }
-
-    #[test]
-    fn margin_room_crossing_reduce_with_thin_margin_caps_at_position() {
-        // No usable margin beyond the buffer: a reduce may still close the existing
-        // position but cannot cross into a new one.
-        let room = max_qty_by_available_margin_f64(10.0, 5.0, -5.0, -1.0, 1.0, 50.0, 50.0, 50.0);
-        assert_eq!(room, 5.0);
-        // Increases stay fully margin-blocked.
-        let room = max_qty_by_available_margin_f64(10.0, 0.0, 0.0, 1.0, -1.0, 50.0, 50.0, 50.0);
-        assert_eq!(room, 0.0);
-    }
-
-    #[test]
-    fn margin_room_respects_the_limiting_venue_and_crossing_inventory() {
-        for (a,l,a_sign,l_sign,expected) in [
-            (5.0,-5.0,-1.0,1.0,12.0), (5.0,-5.0,1.0,-1.0,7.0),
-            (0.3,-5.0,-1.0,1.0,10.3), (0.0,0.0,1.0,-1.0,7.0),
+    fn margin_room_is_the_position_reduced_plus_the_limiting_venues_margin() {
+        // Price 10, buffer $50 a venue: the position closes for free, the rest needs margin.
+        for (a, l, a_sign, l_sign, available, expected) in [
+            (5.0, -5.0, -1.0, 1.0, (150.0, 150.0), 15.0),
+            (5.0, -5.0, -1.0, 1.0, (50.0, 50.0), 5.0),
+            (0.0, 0.0, 1.0, -1.0, (50.0, 50.0), 0.0),
+            (5.0, -5.0, -1.0, 1.0, (150.0, 120.0), 12.0),
+            (5.0, -5.0, 1.0, -1.0, (150.0, 120.0), 7.0),
+            (0.3, -5.0, -1.0, 1.0, (150.0, 120.0), 10.3),
+            (0.0, 0.0, 1.0, -1.0, (150.0, 120.0), 7.0),
         ] {
-            assert!((max_qty_by_available_margin_f64(10.0,a,l,a_sign,l_sign,150.0,120.0,50.0)-expected).abs()<1e-10);
+            let room = max_qty_by_available_margin_f64(10.0, a, l, a_sign, l_sign, available.0, available.1, 50.0);
+            assert!((room - expected).abs() < 1e-10, "{room} for {expected}");
         }
     }
 

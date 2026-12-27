@@ -657,47 +657,16 @@ mod tests {
     }
 
     #[test]
-    fn starts_empty_and_infinitely_stale() {
-        let vb = VenueBook::new();
-        assert!(vb.load().is_none());
-        assert_eq!(vb.last_msg_ns(), 0);
-        assert_eq!(vb.age_ms(Utc::now().timestamp_nanos_opt().unwrap()), i64::MAX);
-    }
-
-    #[test]
-    fn publish_then_load_returns_latest() {
-        let vb = VenueBook::new();
-        vb.publish(book(dec!(100)));
-        let first = vb.load();
-        assert_eq!(first.as_deref().unwrap().best_bid().unwrap().px, dec!(100));
-        vb.publish(book(dec!(101)));
-        let second = vb.load();
-        assert_eq!(second.as_deref().unwrap().best_bid().unwrap().px, dec!(101));
-        // An owned snapshot remains unchanged after a later publication.
-        assert_eq!(first.as_deref().unwrap().best_bid().unwrap().px, dec!(100));
-    }
-
-    #[test]
-    fn touch_refreshes_liveness() {
-        let vb = VenueBook::new();
-        vb.touch();
-        let ns = vb.last_msg_ns();
-        assert!(ns > 0);
-        // age at a time just after the stamp is small and non-negative.
-        let age = vb.age_ms(ns + 5_000_000); // +5ms in ns
-        assert!((0..=10).contains(&age), "age {age}");
-    }
-
-    #[test]
     fn touch_keeps_book_stale_while_connection_is_live() {
         // A trades-only stream: frames arrive (touch) but no book is published.
         let vb = VenueBook::new();
+        assert_eq!(vb.age_ms(1), i64::MAX, "no frame yet");
         vb.touch();
         let now = vb.last_msg_ns();
         // Connection reads alive...
         assert!(vb.age_ms(now) < 10);
         // ...but no book has ever published, so trading-data freshness is infinite.
-        assert_eq!(vb.book_age_ms(now), i64::MAX);
+        assert_eq!((vb.book_age_ms(now), vb.generation()), (i64::MAX, 0));
         // After a real snapshot, both stamps are fresh.
         vb.publish(book(dec!(100)));
         let t = vb.last_book_ns();
@@ -741,19 +710,6 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified())
             .await
             .expect("mark_stream_down must wake an attached strategy loop");
-    }
-
-    #[test]
-    fn generation_bumps_once_per_publish() {
-        let vb = VenueBook::new();
-        assert_eq!(vb.generation(), 0); // no book yet
-        vb.publish(book(dec!(100)));
-        assert_eq!(vb.generation(), 1);
-        vb.publish(book(dec!(101)));
-        assert_eq!(vb.generation(), 2);
-        // touch() is liveness only — it must NOT bump the book generation.
-        vb.touch();
-        assert_eq!(vb.generation(), 2);
     }
 
     #[test]
@@ -825,21 +781,6 @@ mod tests {
     }
 
     #[test]
-    fn publish_hot_stores_both_raw_and_hot() {
-        use crate::livebot::scale::{build_hot_book, MarketScale};
-        let vb = VenueBook::new();
-        let b = book(dec!(100));
-        let scale = MarketScale { tick: dec!(0.1), step: dec!(0.001), hl_qty_step: dec!(0.001) };
-        let hot = build_hot_book(&b, &scale, 12345);
-        vb.publish_hot(b, hot);
-        assert!(vb.load().is_some());
-        let h = vb.load_hot();
-        let h = h.as_deref().unwrap();
-        assert_eq!(h.best_bid_ticks(), Some(1000)); // 100.0 / 0.1
-        assert_eq!(vb.generation(), 1);
-    }
-
-    #[test]
     fn hot_only_publish_sets_guard_until_raw_publish() {
         use crate::livebot::scale::{build_hot_book, MarketScale};
         let vb = VenueBook::new();
@@ -897,14 +838,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn plain_publish_leaves_hot_none() {
-        let vb = VenueBook::new();
-        vb.publish(book(dec!(100)));
-        assert!(vb.load().is_some());
-        assert!(vb.load_hot().is_none());
-    }
-
     #[tokio::test]
     async fn publish_hot_bumps_generation_and_wakes() {
         use crate::livebot::scale::{build_hot_book, MarketScale};
@@ -915,7 +848,8 @@ mod tests {
         let hot = build_hot_book(&b, &scale, 12345);
         vb.publish_hot(b, hot);
         assert_eq!(vb.generation(), 1);
-        assert!(vb.last_book_ns() > 0);
+        assert!(vb.load().is_some() && vb.last_book_ns() > 0);
+        assert_eq!(vb.load_hot().as_deref().unwrap().best_bid_ticks(), Some(1000)); // 100.0 / 0.1
         tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified())
             .await
             .expect("publish_hot must wake an attached strategy loop");

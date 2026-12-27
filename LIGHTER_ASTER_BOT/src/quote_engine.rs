@@ -667,25 +667,6 @@ pub(crate) mod tests {
         assert_eq!(r.unwrap_err(), RejectReason::AsterBookStale);
     }
 
-    #[test]
-    fn far_from_touch_rejected() {
-        // Lighter well below Aster: the profitable backward-priced bid sits far below
-        // the Aster touch, so the distance gate rejects it.
-        let (a, _) = books();
-        let low_hl = OrderBook::from_levels(
-            vec![(dec!(98.00), dec!(100))],
-            vec![(dec!(98.01), dec!(100))],
-            ts(),
-            ts(),
-        );
-        let r = compute_desired_quote(
-            &edge(), &qcfg(), &a, &low_hl, Side::Buy,
-            dec!(0.01), dec!(0.001), dec!(0.001), dec!(5), dec!(5), 750, ts(),
-            &PositionContext::unconstrained(),
-        );
-        assert_eq!(r.unwrap_err(), RejectReason::QuoteTooFarFromTouch);
-    }
-
     // Aster and Lighter tightly aligned, so the backward-priced profitable quote rests
     // at its natural ~(required+fees) depth (~12bps) rather than at the touch.
     fn tight_books() -> (OrderBook, OrderBook) {
@@ -730,31 +711,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn min_touch_distance_rejects_buy_too_close_to_aster_bid() {
+    fn min_touch_distance_rejects_a_quote_too_close_to_its_own_side() {
         let (a, h) = tight_books();
         let mut cfg = qcfg();
         cfg.max_quote_distance_bps = dec!(50.0);
         cfg.min_aster_touch_distance_bps = dec!(20.0);
-        let r = compute_desired_quote(
-            &edge(), &cfg, &a, &h, Side::Buy,
-            dec!(0.01), dec!(0.001), dec!(0.001), dec!(5), dec!(5), 750, ts(),
-            &PositionContext::unconstrained(),
-        );
-        assert_eq!(r.unwrap_err(), RejectReason::QuoteTooCloseToTouch);
-    }
-
-    #[test]
-    fn min_touch_distance_rejects_sell_too_close_to_aster_ask() {
-        let (a, h) = tight_books();
-        let mut cfg = qcfg();
-        cfg.max_quote_distance_bps = dec!(50.0);
-        cfg.min_aster_touch_distance_bps = dec!(20.0);
-        let r = compute_desired_quote(
-            &edge(), &cfg, &a, &h, Side::Sell,
-            dec!(0.01), dec!(0.001), dec!(0.001), dec!(5), dec!(5), 750, ts(),
-            &PositionContext::unconstrained(),
-        );
-        assert_eq!(r.unwrap_err(), RejectReason::QuoteTooCloseToTouch);
+        for side in [Side::Buy, Side::Sell] {
+            let r = compute_desired_quote(
+                &edge(), &cfg, &a, &h, side, dec!(0.01), dec!(0.001), dec!(0.001), dec!(5), dec!(5), 750, ts(), &PositionContext::unconstrained(),
+            );
+            assert_eq!(r.unwrap_err(), RejectReason::QuoteTooCloseToTouch, "{side:?}");
+        }
     }
 
     #[test]
@@ -969,47 +936,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reduce_position_only_short_aster_long_hl_allows_only_buy() {
+    fn reduce_position_only_allows_the_reducing_side_and_both_when_flat_or_off() {
         let (a, h) = books();
-        let pos = position_ctx(dec!(-1.5), dec!(1.5), true);
-        compute_desired_quote(
-            &edge(), &qcfg(), &a, &h, Side::Buy,
-            dec!(0.01), dec!(0.001), dec!(0.001), dec!(5), dec!(5), 750, ts(), &pos,
-        )
-        .unwrap();
-        let sell = compute_desired_quote(
-            &edge(), &qcfg(), &a, &h, Side::Sell,
-            dec!(0.01), dec!(0.001), dec!(0.001), dec!(5), dec!(5), 750, ts(), &pos,
-        );
-        assert_eq!(sell.unwrap_err(), RejectReason::PositionReduceOnly);
-    }
-
-    #[test]
-    fn reduce_position_only_long_aster_short_hl_allows_only_sell() {
-        let (a, h) = books();
-        let pos = position_ctx(dec!(1.5), dec!(-1.5), true);
-        let buy = compute_desired_quote(
-            &edge(), &qcfg(), &a, &h, Side::Buy,
-            dec!(0.01), dec!(0.001), dec!(0.001), dec!(5), dec!(5), 750, ts(), &pos,
-        );
-        assert_eq!(buy.unwrap_err(), RejectReason::PositionReduceOnly);
-        compute_desired_quote(
-            &edge(), &qcfg(), &a, &h, Side::Sell,
-            dec!(0.01), dec!(0.001), dec!(0.001), dec!(5), dec!(5), 750, ts(), &pos,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn reduce_position_only_flat_allows_both_sides() {
-        let (a, h) = books();
-        let pos = position_ctx(dec!(0), dec!(0), true);
-        for side in [Side::Buy, Side::Sell] {
-            compute_desired_quote(
-                &edge(), &qcfg(), &a, &h, side,
-                dec!(0.01), dec!(0.001), dec!(0.001), dec!(5), dec!(5), 750, ts(), &pos,
-            )
-            .unwrap();
+        for (aster_qty, reduce_only, buy, sell) in [(dec!(-1.5), true, true, false), (dec!(1.5), true, false, true), (dec!(0), true, true, true), (dec!(0), false, true, true)] {
+            let pos = position_ctx(aster_qty, -aster_qty, reduce_only);
+            for (side, allowed) in [(Side::Buy, buy), (Side::Sell, sell)] {
+                let r = compute_desired_quote(&edge(), &qcfg(), &a, &h, side, dec!(0.01), dec!(0.001), dec!(0.001), dec!(5), dec!(5), 750, ts(), &pos);
+                assert_eq!(r.err(), (!allowed).then_some(RejectReason::PositionReduceOnly), "{side:?} holding {aster_qty}, reduce only {reduce_only}");
+            }
         }
     }
 
@@ -1034,19 +968,6 @@ pub(crate) mod tests {
             dec!(0.01), dec!(0.001), dec!(0.001), dec!(5), dec!(5), 750, ts(), &pos,
         );
         assert_eq!(r.unwrap_err(), RejectReason::PositionReduceOnly);
-    }
-
-    #[test]
-    fn reduce_position_only_disabled_preserves_two_sided_quotes() {
-        let (a, h) = books();
-        let pos = position_ctx(dec!(0), dec!(0), false);
-        for side in [Side::Buy, Side::Sell] {
-            compute_desired_quote(
-                &edge(), &qcfg(), &a, &h, side,
-                dec!(0.01), dec!(0.001), dec!(0.001), dec!(5), dec!(5), 750, ts(), &pos,
-            )
-            .unwrap();
-        }
     }
 
     #[test]

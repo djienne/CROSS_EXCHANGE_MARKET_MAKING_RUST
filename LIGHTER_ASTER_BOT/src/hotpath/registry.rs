@@ -89,17 +89,6 @@ mod tests {
     }
 
     #[test]
-    fn cells_are_shared_handles() {
-        let reg = VenueRegistry::new(&["BTC".into()]);
-        let a = reg.cell(&"BTC".into(), VenueTag::Aster).unwrap();
-        let b = reg.cell(&"BTC".into(), VenueTag::Aster).unwrap();
-        // Both handles point at the same cell: a publish through one is seen by the other.
-        a.touch();
-        assert_eq!(a.last_msg_ns(), b.last_msg_ns());
-        assert!(b.last_msg_ns() > 0);
-    }
-
-    #[test]
     fn market_idx_roundtrip() {
         let reg = VenueRegistry::new(&["BTC".into(), "ETH".into()]);
         let btc_idx = reg.market_idx(&"BTC".into()).unwrap();

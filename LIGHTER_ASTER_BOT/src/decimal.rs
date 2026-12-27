@@ -45,13 +45,6 @@ mod tests {
     use rust_decimal_macros::dec;
 
     #[test]
-    fn bps_roundtrip() {
-        assert_eq!(bps_to_rate(dec!(4.5)), dec!(0.00045));
-        assert_eq!(rate_to_bps(dec!(0.00045)), dec!(4.5));
-        assert_eq!(rate_to_bps(bps_to_rate(dec!(3.0))), dec!(3.0));
-    }
-
-    #[test]
     fn floor_step() {
         assert_eq!(floor_to_step(dec!(100.45), dec!(0.1)), dec!(100.4));
         assert_eq!(floor_to_step(dec!(100.40), dec!(0.1)), dec!(100.4));

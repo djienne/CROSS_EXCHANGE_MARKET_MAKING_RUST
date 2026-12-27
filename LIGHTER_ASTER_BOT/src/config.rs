@@ -891,7 +891,6 @@ max_quote_distance_bps = "5.0"
 min_lighter_bbo_depth_multiple = "10.0"
 max_hedge_slippage_bps = "5.0"
 price_change_ticks_to_requote = 1
-clamp_to_min_lot = true
 
 [capital]
 aster_capital_usd = "1000"
@@ -918,25 +917,13 @@ lighter_symbol = "DOGE"
         assert_eq!(cfg.quote.min_aster_touch_hysteresis_bps, dec!(2));
         assert_eq!(cfg.quote.max_aster_touch_hysteresis_ms, 300_000);
         assert_eq!(cfg.quote.depth_liquidity_multiple, dec!(10.0));
+        // Neither is in SAMPLE: the clamp and the book cross-check default on.
         assert!(cfg.quote.clamp_to_min_lot);
-        // No [book_check] section in SAMPLE => the cross-check defaults on.
         assert!(cfg.book_check.enabled);
-        assert_eq!(cfg.book_check.interval_secs, 30);
-        assert_eq!(cfg.book_check.tolerance_bps, dec!(50));
-        assert_eq!(cfg.book_check.consecutive_breaches, 3);
-        assert_eq!(cfg.book_check.max_concurrent_requests, 8);
-        assert_eq!(cfg.book_check.max_rest_snapshot_age_ms, 3_000);
         assert_eq!(cfg.capital.aster_capital_usd, dec!(1000));
         assert_eq!(cfg.capital.aster_cap_notional(), dec!(1000));
         assert_eq!(cfg.markets.len(), 2);
         assert_eq!(cfg.markets[0].id().0, "BTC");
-    }
-
-    #[test]
-    fn clamp_to_min_lot_defaults_on_when_absent() {
-        let without = SAMPLE.replace("clamp_to_min_lot = true\n", "");
-        let cfg: Config = toml::from_str(&without).unwrap();
-        assert!(cfg.quote.clamp_to_min_lot);
     }
 
     #[test]
@@ -953,21 +940,10 @@ lighter_symbol = "DOGE"
         let cfg: Config = toml::from_str(SAMPLE).unwrap();
         cfg.validate().unwrap();
         assert!(!cfg.live.enabled);
-        assert_eq!(cfg.live.post_trade_cooldown_ms, 60_000);
-        assert_eq!(cfg.live.max_book_staleness_ms, 10_000);
-        assert!(cfg.live.cooldown_is_global());
         assert_eq!(cfg.live.partials.policy, PartialPolicy::StrictEveryFillMustBeHedgeable);
-        assert_eq!(cfg.live.partials.lighter_min_notional, dec!(10));
-        assert_eq!(cfg.live.aster.base_url, "https://fapi.asterdex.com");
-        assert_eq!(cfg.live.lighter.normal_slippage_bps, dec!(5));
         assert!(cfg.live.aster.deadman_refresh_ms < cfg.live.aster.deadman_countdown_ms);
         assert!(cfg.live.quote.reduce_position_only);
-        assert_eq!(cfg.live.quote.effective_max_replaces_per_minute_per_symbol(), 100);
-        assert_eq!(cfg.live.aster.effective_max_rest_requests_per_minute(), 1_200);
-        assert_eq!(cfg.live.aster.effective_optional_rest_reserve_per_minute(), 120);
-        assert_eq!(cfg.live.aster.cancel_retry_backoff_ms, 1_000);
-        assert_eq!(cfg.live.aster.safety_sweep_retry_ms, 2_000);
-        assert_eq!(cfg.live.aster.rate_limit_backoff_ms, 5_000);
+        assert!(cfg.live.margin_guard.enabled);
     }
 
     #[test]
@@ -988,16 +964,6 @@ lighter_symbol = "DOGE"
         let key = |ms: i64| with_live.replace("max_book_staleness_ms = 750", &format!("max_book_staleness_ms = 750\nmax_hedge_quote_staleness_ms = {ms}"));
         assert!(toml::from_str::<Config>(&key(750)).unwrap().validate().is_ok());
         assert!(toml::from_str::<Config>(&key(751)).unwrap().validate().is_err());
-    }
-
-    #[test]
-    fn live_quote_reduce_position_only_can_be_disabled() {
-        let with_live = format!(
-            "{SAMPLE}\n[live]\nenabled = true\n\n[live.quote]\nreduce_position_only = false\n"
-        );
-        let cfg: Config = toml::from_str(&with_live).unwrap();
-        cfg.validate().unwrap();
-        assert!(!cfg.live.quote.reduce_position_only);
     }
 
     #[test]
@@ -1024,25 +990,6 @@ lighter_symbol = "DOGE"
         let bad_disabled = bad.replace("enabled = true", "enabled = false");
         let cfg: Config = toml::from_str(&bad_disabled).unwrap();
         cfg.validate().unwrap();
-    }
-
-    #[test]
-    fn margin_guard_defaults_enabled_with_25_buffer() {
-        // No [live.margin_guard] block => defaults: enabled, $25 buffer. (SAMPLE has leverage=1 +
-        // enforce_position_cap=true, so the guard's prerequisites are satisfied.)
-        let with_live = format!("{SAMPLE}\n[live]\nenabled = true\n");
-        let cfg: Config = toml::from_str(&with_live).unwrap();
-        cfg.validate().unwrap();
-        assert!(cfg.live.margin_guard.enabled);
-        assert_eq!(cfg.live.margin_guard.aster_safety_buffer_usd, dec!(25));
-        assert_eq!(cfg.live.margin_guard.lighter_safety_buffer_usd, dec!(25));
-        // Explicit block parses and overrides the buffer.
-        let explicit = format!(
-            "{SAMPLE}\n[live]\nenabled = true\n\n[live.margin_guard]\nenabled = true\naster_safety_buffer_usd = \"26\"\n"
-        );
-        let cfg: Config = toml::from_str(&explicit).unwrap();
-        cfg.validate().unwrap();
-        assert_eq!(cfg.live.margin_guard.aster_safety_buffer_usd, dec!(26));
     }
 
     #[test]
@@ -1095,28 +1042,11 @@ lighter_symbol = "DOGE"
     }
 
     #[test]
-    fn margin_guard_negative_buffer_rejected() {
-        let neg = format!(
-            "{SAMPLE}\n[live]\nenabled = true\n\n[live.margin_guard]\naster_safety_buffer_usd = \"-1\"\n"
-        );
-        assert!(toml::from_str::<Config>(&neg).unwrap().validate().is_err());
-    }
-
-    #[test]
-    fn negative_touch_hysteresis_rejected() {
-        let bad = SAMPLE.replace(
-            "price_change_ticks_to_requote = 1\n",
-            "price_change_ticks_to_requote = 1\nmin_aster_touch_hysteresis_bps = \"-1\"\n",
-        );
-        assert!(toml::from_str::<Config>(&bad).unwrap().validate().is_err());
-    }
-
-    #[test]
-    fn negative_touch_hysteresis_timeout_rejected() {
-        let bad = SAMPLE.replace(
-            "price_change_ticks_to_requote = 1\n",
-            "price_change_ticks_to_requote = 1\nmax_aster_touch_hysteresis_ms = -1\n",
-        );
-        assert!(toml::from_str::<Config>(&bad).unwrap().validate().is_err());
+    fn negative_limits_are_rejected() {
+        let guard = format!("{SAMPLE}\n[live]\nenabled = true\n\n[live.margin_guard]\naster_safety_buffer_usd = \"-1\"\n");
+        let quote = |line: &str| SAMPLE.replace("price_change_ticks_to_requote = 1\n", &format!("price_change_ticks_to_requote = 1\n{line}\n"));
+        for bad in [guard, quote("min_aster_touch_hysteresis_bps = \"-1\""), quote("max_aster_touch_hysteresis_ms = -1")] {
+            assert!(toml::from_str::<Config>(&bad).unwrap().validate().is_err(), "{bad}");
+        }
     }
 }

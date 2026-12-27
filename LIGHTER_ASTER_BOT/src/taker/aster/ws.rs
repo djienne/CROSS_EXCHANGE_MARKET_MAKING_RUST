@@ -349,14 +349,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_combined_depth() {
-        let raw = r#"{"stream":"hypeusdt@depth20@100ms","data":{"e":"depthUpdate","E":1,"T":2,"b":[["10","1"]],"a":[["11","2"]]}}"#;
-        let book = Merged::default().apply(raw).unwrap().unwrap();
-        assert_eq!(book.best_bid().unwrap().px, dec!(10));
-        assert_eq!(book.best_ask().unwrap().px, dec!(11));
-    }
-
-    #[test]
     fn a_newer_ticker_lies_over_the_snapshot_and_an_older_one_does_not() {
         let depth = |u: u64| format!(r#"{{"stream":"hypeusdt@depth20@100ms","data":{{"e":"depthUpdate","E":5,"T":5,"u":{u},"b":[["10","1"],["9.9","1"]],"a":[["10.1","1"],["10.2","1"]]}}}}"#);
         let ticker = |u: u64, bid: &str, ask: &str| format!(r#"{{"stream":"hypeusdt@bookTicker","data":{{"e":"bookTicker","u":{u},"b":"{bid}","B":"3","a":"{ask}","A":"4","T":5,"E":6}}}}"#);

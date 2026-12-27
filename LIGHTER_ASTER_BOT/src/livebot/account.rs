@@ -257,24 +257,6 @@ mod tests {
     }
 
     #[test]
-    fn reported_position_lookup() {
-        let s = snap();
-        assert_eq!(s.reported_position(Venue::Aster, &"BTC".into()), dec!(0.5));
-        assert_eq!(s.reported_position(Venue::Hedge, &"BTC".into()), dec!(-0.5));
-        assert_eq!(s.reported_position(Venue::Aster, &"ETH".into()), dec!(0)); // absent
-    }
-
-    #[test]
-    fn account_state_publish_and_generation() {
-        let st = AccountState::default();
-        assert_eq!(st.load().generation, 0);
-        st.publish(snap());
-        assert_eq!(st.load().generation, 1);
-        assert_eq!(st.load().generation, 1);
-        assert_eq!(st.load().aster_available_usd, dec!(1000));
-    }
-
-    #[test]
     fn total_equity_includes_hl_unrealized() {
         let mut s = snap();
         assert_eq!(s.total_equity_usd(), dec!(1900));

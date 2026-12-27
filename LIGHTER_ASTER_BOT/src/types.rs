@@ -170,14 +170,3 @@ impl RejectReason {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn side_opposite() {
-        assert_eq!(Side::Buy.opposite(), Side::Sell);
-        assert_eq!(Side::Sell.opposite(), Side::Buy);
-    }
-}

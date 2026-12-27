@@ -674,60 +674,31 @@ mod tests {
     }
 
     #[test]
-    fn immediate_fill_parses_zero_ioc_fill() {
-        let body = r#"{"orderId":2075571341,"status":"NEW","executedQty":"0","cumQty":"0","cumQuote":"0","avgPrice":"0"}"#;
-        let fill = immediate_fill_from_order_response(body).expect("fill parse");
-        assert_eq!(fill.qty, Decimal::ZERO);
-        assert_eq!(fill.notional, Decimal::ZERO);
+    fn immediate_fill_reads_the_quantity_and_the_quote_filled() {
+        for (body, qty, notional) in [
+            (r#"{"orderId":2075571341,"status":"NEW","executedQty":"0","cumQty":"0","cumQuote":"0","avgPrice":"0"}"#, dec!(0), dec!(0)),
+            // cumQuote, not executedQty x avgPrice.
+            (r#"{"orderId":1,"status":"FILLED","executedQty":"0.21","cumQty":"0.21","cumQuote":"12.931107","avgPrice":"61.5767"}"#, dec!(0.21), dec!(12.931107)),
+            (r#"{"orderId":1,"status":"PARTIALLY_FILLED","cumQty":"0.07","cumQuote":"4.305","avgPrice":"61.5"}"#, dec!(0.07), dec!(4.305)),
+        ] {
+            let fill = immediate_fill_from_order_response(body).expect("fill parse");
+            assert_eq!((fill.qty, fill.notional), (qty, notional), "{body}");
+        }
     }
 
     #[test]
-    fn immediate_fill_prefers_cum_quote() {
-        let body = r#"{"orderId":1,"status":"FILLED","executedQty":"0.21","cumQty":"0.21","cumQuote":"12.931107","avgPrice":"61.5767"}"#;
-        let fill = immediate_fill_from_order_response(body).expect("fill parse");
-        assert_eq!(fill.qty, dec!(0.21));
-        assert_eq!(fill.notional, dec!(12.931107));
+    fn an_absent_position_is_flat_and_a_malformed_one_an_error() {
+        for (rows, qty) in [
+            (r#"[{"symbol":"HYPEUSDT","positionAmt":"-0.42"}]"#, Some(dec!(-0.42))),
+            (r#"[{"symbol":"BTCUSDT","positionAmt":"1.5"}]"#, Some(dec!(0))),
+            ("[]", Some(dec!(0))),
+            (r#"[{"symbol":"HYPEUSDT","positionAmt":"garbage"}]"#, None),
+        ] {
+            let parsed: Vec<AsterPositionRow> = serde_json::from_str(rows).unwrap();
+            assert_eq!(position_qty_from_rows(&parsed, "HYPEUSDT").ok(), qty, "{rows}");
+        }
     }
 
-    #[test]
-    fn position_qty_absent_row_means_flat() {
-        let rows: Vec<AsterPositionRow> =
-            serde_json::from_str(r#"[{"symbol":"BTCUSDT","positionAmt":"1.5"}]"#).unwrap();
-        assert_eq!(
-            position_qty_from_rows(&rows, "HYPEUSDT").unwrap(),
-            Decimal::ZERO
-        );
-        assert_eq!(
-            position_qty_from_rows(&[], "HYPEUSDT").unwrap(),
-            Decimal::ZERO
-        );
-    }
-
-    #[test]
-    fn position_qty_parses_present_row() {
-        let rows: Vec<AsterPositionRow> =
-            serde_json::from_str(r#"[{"symbol":"HYPEUSDT","positionAmt":"-0.42"}]"#).unwrap();
-        assert_eq!(
-            position_qty_from_rows(&rows, "HYPEUSDT").unwrap(),
-            dec!(-0.42)
-        );
-    }
-
-    #[test]
-    fn position_qty_malformed_row_is_error_not_zero() {
-        let rows: Vec<AsterPositionRow> =
-            serde_json::from_str(r#"[{"symbol":"HYPEUSDT","positionAmt":"garbage"}]"#).unwrap();
-        assert!(position_qty_from_rows(&rows, "HYPEUSDT").is_err());
-    }
-
-
-    #[test]
-    fn immediate_fill_uses_cum_qty_when_executed_qty_missing() {
-        let body = r#"{"orderId":1,"status":"PARTIALLY_FILLED","cumQty":"0.07","cumQuote":"4.305","avgPrice":"61.5"}"#;
-        let fill = immediate_fill_from_order_response(body).expect("fill parse");
-        assert_eq!(fill.qty, dec!(0.07));
-        assert_eq!(fill.notional, dec!(4.305));
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_ioc_takes_from_the_dry_run_venue() {

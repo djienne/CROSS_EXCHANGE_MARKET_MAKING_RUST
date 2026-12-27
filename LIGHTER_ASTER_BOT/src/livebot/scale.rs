@@ -464,16 +464,6 @@ pub(crate) mod tests {
         assert_eq!(s.qty_to_lots(dec!(-1)), 0);
     }
 
-    fn book() -> OrderBook {
-        let now = Utc::now();
-        OrderBook::from_levels(
-            vec![(dec!(100.0), dec!(2)), (dec!(99.9), dec!(5))],
-            vec![(dec!(100.1), dec!(3)), (dec!(100.2), dec!(4))],
-            now,
-            now,
-        )
-    }
-
     #[test]
     fn parses_exchange_strings_to_scaled_units_without_decimal() {
         let s = MarketScale::from_spec(&spec());
@@ -530,27 +520,6 @@ pub(crate) mod tests {
         assert_eq!(hb.best_bid_ticks(), Some(1000));
         assert_eq!(hb.bids()[0].qty_lots, 5000);
         assert_eq!(hb.best_ask_ticks(), Some(1001));
-    }
-
-    #[test]
-    fn hot_book_from_decimal() {
-        let s = MarketScale::from_spec(&spec());
-        let hb = build_hot_book(&book(), &s, 123);
-        assert_eq!(hb.recv_ns, 123);
-        assert_eq!(hb.best_bid_ticks(), Some(1000));
-        assert_eq!(hb.best_ask_ticks(), Some(1001));
-        assert_eq!(hb.bids().len(), 2);
-        assert_eq!(hb.asks().len(), 2);
-        assert!(!hb.is_crossed());
-    }
-
-    #[test]
-    fn hot_book_detects_crossed() {
-        let s = MarketScale::from_spec(&spec());
-        let now = Utc::now();
-        let crossed = OrderBook::from_levels(vec![(dec!(101), dec!(1))], vec![(dec!(100), dec!(1))], now, now);
-        let hb = build_hot_book(&crossed, &s, 0);
-        assert!(hb.is_crossed());
     }
 
     #[test]

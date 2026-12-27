@@ -122,41 +122,19 @@ mod tests {
     }
 
     #[test]
-    fn class_a_when_every_step_hedges() {
-        // ref 100, Lighter min $10 => hl_min 0.1. step 0.1 => a single-step partial (0.1) clears.
-        // desired $100 => 1.0 >= 0.1. => Class A.
-        let s = spec(dec!(0.1), dec!(10), dec!(0.001));
-        let c = classify(&s, dec!(100), dec!(100));
-        assert_eq!(c.class, PairClass::A);
-        assert!(is_eligible(c.class, PartialPolicy::StrictEveryFillMustBeHedgeable));
-    }
-
-    #[test]
-    fn class_b_when_partial_can_be_sub_min() {
-        // ref 100, Lighter min $10 => hl_min 0.1. step 0.001 => a 0.001 partial ($0.10) is sub-min.
-        // desired $100 => 1.0 >= 0.1 hedgeable in full. => Class B.
-        let s = spec(dec!(0.001), dec!(10), dec!(0.001));
-        let c = classify(&s, dec!(100), dec!(100));
-        assert_eq!(c.class, PairClass::B);
-        assert!(!is_eligible(c.class, PartialPolicy::StrictEveryFillMustBeHedgeable));
-        assert!(is_eligible(c.class, PartialPolicy::AccumulateSubMin));
-    }
-
-    #[test]
-    fn class_c_when_quote_below_hl_min() {
-        // ref 100, Lighter min $50 => hl_min 0.5. desired $20 => 0.2 < 0.5 => Class C (un-hedgeable).
-        let s = spec(dec!(0.001), dec!(50), dec!(0.001));
-        let c = classify(&s, dec!(100), dec!(20));
-        assert_eq!(c.class, PairClass::C);
-        assert!(!is_eligible(c.class, PartialPolicy::StrictEveryFillMustBeHedgeable));
-        assert!(!is_eligible(c.class, PartialPolicy::AccumulateSubMin));
-    }
-
-    #[test]
-    fn class_d_on_degenerate_spec() {
-        let s = spec(dec!(0), dec!(10), dec!(0.001));
-        assert_eq!(classify(&s, dec!(100), dec!(100)).class, PairClass::D);
-        assert_eq!(classify(&spec(dec!(0.1), dec!(10), dec!(0.001)), dec!(0), dec!(100)).class, PairClass::D);
+    fn a_pair_is_classed_by_what_its_partial_fills_can_hedge() {
+        use PartialPolicy::{AccumulateSubMin, StrictEveryFillMustBeHedgeable};
+        // Aster step, Lighter minimum notional, reference price, quote notional.
+        for (step, min, px, notional, class, strict, accumulate) in [
+            (dec!(0.1), dec!(10), dec!(100), dec!(100), PairClass::A, true, true), // every step hedges
+            (dec!(0.001), dec!(10), dec!(100), dec!(100), PairClass::B, false, true), // a $0.10 partial is under $10
+            (dec!(0.001), dec!(50), dec!(100), dec!(20), PairClass::C, false, false), // the whole quote is under it
+            (dec!(0), dec!(10), dec!(100), dec!(100), PairClass::D, false, false),
+            (dec!(0.1), dec!(10), dec!(0), dec!(100), PairClass::D, false, false),
+        ] {
+            let c = classify(&spec(step, min, dec!(0.001)), px, notional).class;
+            assert_eq!((c, is_eligible(c, StrictEveryFillMustBeHedgeable), is_eligible(c, AccumulateSubMin)), (class, strict, accumulate));
+        }
     }
 
 }

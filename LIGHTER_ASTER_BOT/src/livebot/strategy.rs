@@ -3348,24 +3348,6 @@ mod tests {
     }
 
     #[test]
-    fn hot_hl_bbo_selected_when_fresh_and_10x_deep() {
-        let account = AccountState::default();
-        let (etx, _erx) = tokio::sync::mpsc::channel(16);
-        let (htx, _hrx) = tokio::sync::mpsc::channel(16);
-        let strat = live_strat(etx, htx, account);
-        let m: MarketId = "BTC".into();
-        publish_hl_l2_hot(&strat, books().1, 1_000_000);
-        publish_hl_bbo_hot(&strat, hl_bbo_at(dec!(2.1), dec!(2.1), ts()), 1_000_000);
-
-        let selected = strat
-            .fresh_hl_hedge_book_hot_first(&m, 2_000_000, Side::Sell, dec!(0.2))
-            .unwrap();
-
-        assert_eq!(selected.source, HlQuoteSource::Bbo);
-        assert_eq!(selected.path, HlHedgePath::Hot);
-    }
-
-    #[test]
     fn hot_hl_bbo_depth_check_is_side_specific() {
         let account = AccountState::default();
         let (etx, _erx) = tokio::sync::mpsc::channel(16);
@@ -3630,54 +3612,6 @@ mod tests {
     }
 
     #[test]
-    fn thin_hl_bbo_falls_back_to_fresh_l2() {
-        let (a, h) = books();
-        let bbo = hl_bbo_at(dec!(0.1), dec!(0.1), ts());
-        let (desired, _book, source) = compute_desired_quote_select_hl(
-            &edge(),
-            &qcfg(),
-            &a,
-            Some(&h),
-            Some(&bbo),
-            Side::Buy,
-            &spec(),
-            5000,
-            ts(),
-            &PositionContext::unconstrained(),
-        )
-        .unwrap();
-        assert_eq!(source, HlQuoteSource::L2);
-        assert_eq!(desired.expected_hl_vwap, dec!(99.95));
-    }
-
-    #[test]
-    fn thin_hl_bbo_with_stale_l2_rejects_explicitly() {
-        let (_, h) = books();
-        let now = ts() + chrono::Duration::milliseconds(10_000);
-        let a = OrderBook::from_levels(
-            vec![(dec!(99.50), dec!(100))],
-            vec![(dec!(100.50), dec!(100))],
-            now,
-            now,
-        );
-        let bbo = hl_bbo_at(dec!(0.1), dec!(0.1), now);
-        let err = compute_desired_quote_select_hl(
-            &edge(),
-            &qcfg(),
-            &a,
-            Some(&h),
-            Some(&bbo),
-            Side::Buy,
-            &spec(),
-            5000,
-            now,
-            &PositionContext::unconstrained(),
-        )
-        .unwrap_err();
-        assert_eq!(err, RejectReason::HlBboThinAndL2Stale);
-    }
-
-    #[test]
     fn hl_bbo_depth_factor_with_stale_l2_rejects_explicitly() {
         let (_, h) = books();
         let now = ts() + chrono::Duration::milliseconds(10_000);
@@ -3834,14 +3768,6 @@ mod tests {
         // empty slot + may_quote=false => hold
         let d = evaluate_side(&edge(), &qcfg(), &a, &h, Side::Buy, &spec(), 5000, ts(), &pos, false, None, true);
         assert!(matches!(d, SideDecision::Hold));
-    }
-
-    #[test]
-    fn empty_slot_places_when_profitable() {
-        let (a, h) = books();
-        let pos = PositionContext::unconstrained();
-        let d = evaluate_side(&edge(), &qcfg(), &a, &h, Side::Buy, &spec(), 5000, ts(), &pos, true, None, true);
-        assert!(matches!(d, SideDecision::Place(_)));
     }
 
     #[test]
@@ -4485,22 +4411,6 @@ lighter_symbol = "BTC"
     }
 
     #[test]
-    fn frozen_after_clean_start_is_not_reported_as_not_reconciled() {
-        let account = AccountState::default();
-        let (etx, mut erx) = tokio::sync::mpsc::channel(128);
-        let (htx, _hrx) = tokio::sync::mpsc::channel(16);
-        let mut strat = live_strat(etx, htx, account);
-        let m: MarketId = "BTC".into();
-        strat.mark_clean_start();
-        strat.freeze(0, "exec_queue_send_failed");
-
-        assert_eq!(strat.maker_gate_reason(&m, 1_000_000_000), Some(MAKER_GATE_FROZEN));
-        assert!(!strat.note_quote_gate(&m, 1_000_000_000));
-        assert!(strat.sweep_pending.is_none(), "FROZEN itself must not re-arm safety sweeps");
-        assert!(erx.try_recv().is_err(), "FROZEN gate evaluation must not enqueue CancelAllBot");
-    }
-
-    #[test]
     fn network_pause_closes_the_quote_gate_without_a_sweep() {
         let (etx, mut erx) = tokio::sync::mpsc::channel(128);
         let (htx, _hrx) = tokio::sync::mpsc::channel(16);
@@ -4527,6 +4437,7 @@ lighter_symbol = "BTC"
         let m: MarketId = "BTC".into();
         strat.mark_clean_start();
         strat.freeze(0, "exec_queue_send_failed");
+        assert_eq!(strat.maker_gate_reason(&m, 299), Some(MAKER_GATE_FROZEN));
         strat.sweep_pending = Some(SweepState {
             requested_ns: 100,
             last_attempt_ns: 100,

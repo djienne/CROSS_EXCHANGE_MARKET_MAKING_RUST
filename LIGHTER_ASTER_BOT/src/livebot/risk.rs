@@ -180,12 +180,12 @@ mod tests {
     use rust_decimal_macros::dec;
 
     #[test]
-    fn global_cooldown_suppresses_every_market() {
+    fn a_global_cooldown_suppresses_every_market_and_never_shortens() {
         let mut c = CooldownState::new(CooldownScope::Global);
-        c.trigger(1_000, 60_000_000_000, &"BTC".into()); // 60s in ns
-        assert!(c.active(1_000, &"BTC".into()));
-        assert!(c.active(1_000, &"ETH".into())); // global: ETH suppressed too
-        assert!(!c.active(60_001_000_000, &"ETH".into())); // expired
+        c.trigger(0, 60_000_000_000, &"BTC".into()); // 60s in ns
+        c.trigger(1_000, 10_000_000_000, &"BTC".into()); // later but shorter: the deadline stays
+        assert!(c.active(59_999_999_999, &"BTC".into()) && c.active(59_999_999_999, &"ETH".into()));
+        assert!(!c.active(60_000_000_000, &"BTC".into()) && !c.active(60_000_000_000, &"ETH".into()));
     }
 
     #[test]
@@ -199,22 +199,8 @@ mod tests {
     }
 
     #[test]
-    fn cooldown_never_shortens() {
-        let mut c = CooldownState::new(CooldownScope::Global);
-        c.trigger(0, 60_000_000_000, &"BTC".into());
-        // a later, shorter trigger must not pull the deadline in
-        c.trigger(1_000, 10_000_000_000, &"BTC".into());
-        assert!(c.active(59_999_999_999, &"BTC".into()));
-        assert!(!c.active(60_000_000_000, &"BTC".into()));
-    }
-
-    #[test]
-    fn gate_passes_when_all_clear() {
-        assert!(evaluate_maker_gate(&MakerGateInputs::all_clear()).is_ok());
-    }
-
-    #[test]
     fn gate_reports_worst_reason_first() {
+        assert!(evaluate_maker_gate(&MakerGateInputs::all_clear()).is_ok());
         // orphan hedge outranks a stale account snapshot
         let mut i = MakerGateInputs::all_clear();
         i.no_orphan_hedge = false;

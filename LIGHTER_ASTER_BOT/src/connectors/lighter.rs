@@ -398,33 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn handle_value_detects_orderbook_offset_gap_without_nonce() {
-        let tap = Tap::none();
-        let mut state = StreamState::default();
-
-        let snapshot = serde_json::json!({
-            "type": "subscribed/order_book",
-            "offset": 10,
-            "order_book": {
-                "bids": [{"price": "100", "size": "1"}],
-                "asks": [{"price": "101", "size": "2"}]
-            }
-        });
-        assert!(handle_value(&snapshot, &tap, &mut state));
-        assert_eq!(state.book.last_offset, Some(10));
-
-        let gap = serde_json::json!({
-            "type": "update/order_book",
-            "offset": 12,
-            "order_book": {
-                "bids": [{"price": "100", "size": "0"}],
-                "asks": []
-            }
-        });
-        assert!(!handle_value(&gap, &tap, &mut state));
-    }
-
-    #[test]
     fn handle_value_skips_duplicate_offset_without_resync() {
         let (published, tap) = recording_tap();
         let mut state = StreamState::default();
@@ -483,30 +456,6 @@ mod tests {
         });
         assert!(!handle_value(&delta, &tap, &mut state));
         assert!(!state.book.initialized);
-    }
-
-    #[test]
-    fn handle_value_rejects_delta_without_sequence_metadata() {
-        let tap = Tap::none();
-        let mut state = StreamState::default();
-
-        let snapshot = serde_json::json!({
-            "type": "subscribed/order_book",
-            "order_book": {
-                "bids": [{"price": "100", "size": "1"}],
-                "asks": [{"price": "101", "size": "2"}]
-            }
-        });
-        assert!(handle_value(&snapshot, &tap, &mut state));
-
-        let unsequenced = serde_json::json!({
-            "type": "update/order_book",
-            "order_book": {
-                "bids": [{"price": "100", "size": "0"}],
-                "asks": []
-            }
-        });
-        assert!(!handle_value(&unsequenced, &tap, &mut state));
     }
 
     #[test]

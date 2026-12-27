@@ -81,58 +81,20 @@ mod tests {
     use rust_decimal_macros::dec;
 
     #[test]
-    fn open_and_extend_averages() {
-        let mut p = SignedPosition::default();
-        assert_eq!(p.apply_fill(dec!(1), dec!(100)), dec!(0));
-        assert_eq!(p.qty, dec!(1));
-        assert_eq!(p.avg_px, dec!(100));
-        // Add 1 more at 102 -> avg 101.
-        assert_eq!(p.apply_fill(dec!(1), dec!(102)), dec!(0));
-        assert_eq!(p.qty, dec!(2));
-        assert_eq!(p.avg_px, dec!(101));
-    }
-
-    #[test]
-    fn partial_close_books_pnl_keeps_avg() {
-        let mut p = SignedPosition::default();
-        p.apply_fill(dec!(2), dec!(100)); // long 2 @ 100
-        // Sell 1 @ 105 -> realized +5, residual long 1 @ 100.
-        let realized = p.apply_fill(dec!(-1), dec!(105));
-        assert_eq!(realized, dec!(5));
-        assert_eq!(p.qty, dec!(1));
-        assert_eq!(p.avg_px, dec!(100));
-    }
-
-    #[test]
-    fn full_close_flattens() {
-        let mut p = SignedPosition::default();
-        p.apply_fill(dec!(1), dec!(100));
-        let realized = p.apply_fill(dec!(-1), dec!(99)); // long closed at a loss
-        assert_eq!(realized, dec!(-1));
-        assert_eq!(p.qty, dec!(0));
-        assert_eq!(p.avg_px, dec!(0));
-    }
-
-    #[test]
-    fn flip_opens_fresh_at_new_price() {
-        let mut p = SignedPosition::default();
-        p.apply_fill(dec!(1), dec!(100)); // long 1 @ 100
-        // Sell 3 @ 110: closes 1 (+10), flips to short 2 @ 110.
-        let realized = p.apply_fill(dec!(-3), dec!(110));
-        assert_eq!(realized, dec!(10));
-        assert_eq!(p.qty, dec!(-2));
-        assert_eq!(p.avg_px, dec!(110));
-    }
-
-    #[test]
-    fn short_then_cover_signs() {
-        let mut p = SignedPosition::default();
-        p.apply_fill(dec!(-2), dec!(100)); // short 2 @ 100
-        assert_eq!(p.qty, dec!(-2));
-        // Buy 1 @ 98 to cover -> realized +2 (short profits when buying lower).
-        let realized = p.apply_fill(dec!(1), dec!(98));
-        assert_eq!(realized, dec!(2));
-        assert_eq!(p.qty, dec!(-1));
-        assert_eq!(p.avg_px, dec!(100));
+    fn fills_average_book_and_flip_the_position() {
+        // The first fill, the second, what the second realizes, the quantity and average left.
+        for (first, second, realized, qty, avg) in [
+            ((dec!(1), dec!(100)), (dec!(1), dec!(102)), dec!(0), dec!(2), dec!(101)),
+            ((dec!(2), dec!(100)), (dec!(-1), dec!(105)), dec!(5), dec!(1), dec!(100)),
+            ((dec!(1), dec!(100)), (dec!(-1), dec!(99)), dec!(-1), dec!(0), dec!(0)),
+            ((dec!(1), dec!(100)), (dec!(-3), dec!(110)), dec!(10), dec!(-2), dec!(110)), // flips
+            ((dec!(-2), dec!(100)), (dec!(1), dec!(98)), dec!(2), dec!(-1), dec!(100)), // covers a short
+        ] {
+            let mut p = SignedPosition::default();
+            assert_eq!(p.apply_fill(first.0, first.1), dec!(0));
+            assert_eq!((p.qty, p.avg_px), first);
+            assert_eq!(p.apply_fill(second.0, second.1), realized);
+            assert_eq!((p.qty, p.avg_px), (qty, avg), "{first:?} then {second:?}");
+        }
     }
 }

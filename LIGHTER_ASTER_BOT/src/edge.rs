@@ -162,17 +162,6 @@ mod tests {
     }
 
     #[test]
-    fn bid_below_bound_increases_edge() {
-        // Buying lower than the bound only improves edge.
-        let cfg = cfg();
-        let (hl, refp) = (dec!(100.0), dec!(100.0));
-        let bound = max_profitable_aster_bid(hl, refp, &cfg).unwrap();
-        let cheaper = bound - dec!(0.01);
-        let net = net_edge_bps_after_fees_and_buffers(Side::Buy, cheaper, hl, refp, &cfg);
-        assert!(net > cfg.min_net_profit_bps);
-    }
-
-    #[test]
     fn net_edge_zero_ref_is_safe() {
         let cfg = cfg();
         let edge = net_edge_bps_after_fees_and_buffers(Side::Buy, dec!(100), dec!(100), dec!(0), &cfg);

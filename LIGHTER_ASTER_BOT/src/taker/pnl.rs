@@ -737,29 +737,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn breaker_trips_at_exact_max_loss() {
-        let dir = tmp_dir("trip");
-        let market = MarketId::from("HYPE");
-        let mut tracker = PnlTracker::new(&cfg(&dir), &market, Utc::now()).unwrap();
-        let update = tracker
-            .record_trade(row("2026-06-23T23:00:01Z", dec!(-5.00)))
-            .await.unwrap();
-        assert!(update.breaker.is_some());
-        assert!(tracker.active_breaker().unwrap().is_some());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn breaker_does_not_trip_before_max_loss() {
-        let dir = tmp_dir("notrip");
-        let market = MarketId::from("HYPE");
-        let mut tracker = PnlTracker::new(&cfg(&dir), &market, Utc::now()).unwrap();
-        let update = tracker
-            .record_trade(row("2026-06-23T23:00:01Z", dec!(-4.99)))
-            .await.unwrap();
-        assert!(update.breaker.is_none());
-        assert!(tracker.active_breaker().unwrap().is_none());
-        let _ = fs::remove_dir_all(dir);
+    async fn breaker_trips_at_exact_max_loss_and_not_before() {
+        for (loss, trips) in [(dec!(-4.99), false), (dec!(-5.00), true)] {
+            let dir = tmp_dir("trip");
+            let mut tracker = PnlTracker::new(&cfg(&dir), &MarketId::from("HYPE"), Utc::now()).unwrap();
+            let update = tracker.record_trade(row("2026-06-23T23:00:01Z", loss)).await.unwrap();
+            assert_eq!((update.breaker.is_some(), tracker.active_breaker().unwrap().is_some()), (trips, trips), "{loss}");
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]

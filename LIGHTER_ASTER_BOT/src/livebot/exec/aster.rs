@@ -1403,66 +1403,28 @@ mod tests {
         assert_eq!(map["newClientOrderId"], "Xs-BTC-B-0");
         assert_eq!(map["positionSide"], "BOTH"); // one-way mode
         assert!(!map.contains_key("reduceOnly"));
+        let reducing = r.place_params(&"BTC".into(), Side::Sell, 1000, 5, "Xs-BTC-S-0", true).unwrap();
+        assert!(reducing.iter().any(|(k, v)| *k == "reduceOnly" && v == "true"));
     }
 
     #[test]
-    fn place_params_reduce_only_flag() {
-        let r = rest();
-        let p = r.place_params(&"BTC".into(), Side::Sell, 1000, 5, "Xs-BTC-S-0", true).unwrap();
-        let map: HashMap<_, _> = p.iter().cloned().collect();
-        assert_eq!(map["reduceOnly"], "true");
-    }
-
-    #[test]
-    fn classify_place_ack_on_new() {
-        let body = r#"{"orderId":2037568488,"symbol":"HYPEUSDT","status":"NEW","clientOrderId":"Xs-BTC-B-0","price":"100.0"}"#;
-        match classify_place("Xs-BTC-B-0", body) {
-            ExecEvent::PlaceAck { client_id, venue_order_id } => {
-                assert_eq!(client_id, "Xs-BTC-B-0");
-                assert_eq!(venue_order_id, "2037568488");
-            }
-            other => panic!("expected PlaceAck, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn classify_place_reject_on_expired_post_only() {
-        let body = r#"{"orderId":1,"symbol":"HYPEUSDT","status":"EXPIRED","clientOrderId":"x"}"#;
-        assert!(matches!(classify_place("x", body), ExecEvent::PlaceReject { .. }));
-    }
-
-    #[test]
-    fn classify_place_reject_on_error_code() {
-        let body = r#"{"code":-4164,"msg":"Order's notional must be no smaller than 5"}"#;
-        match classify_place("x", body) {
-            ExecEvent::PlaceReject { reason, .. } => assert!(reason.contains("-4164")),
-            other => panic!("expected PlaceReject, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn classify_place_unknown_on_fill_status() {
-        let body = r#"{"orderId":1,"symbol":"HYPEUSDT","status":"FILLED","clientOrderId":"x"}"#;
-        match classify_place("x", body) {
-            ExecEvent::PlaceUnknown { reason, .. } => assert!(reason.contains("fill status")),
-            other => panic!("expected PlaceUnknown, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn classify_place_unknown_on_unparseable_success_body() {
-        match classify_place("x", "not json") {
-            ExecEvent::PlaceUnknown { reason, .. } => assert!(reason.contains("unparseable")),
-            other => panic!("expected PlaceUnknown, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn classify_place_unknown_on_new_without_order_id() {
-        let body = r#"{"status":"NEW","clientOrderId":"x"}"#;
-        match classify_place("x", body) {
-            ExecEvent::PlaceUnknown { reason, .. } => assert!(reason.contains("missing orderId")),
-            other => panic!("expected PlaceUnknown, got {other:?}"),
+    fn a_place_answer_is_an_ack_a_reject_or_unknown() {
+        for (body, expected, why) in [
+            (r#"{"orderId":2037568488,"symbol":"HYPEUSDT","status":"NEW","clientOrderId":"x","price":"100.0"}"#, "ack", "2037568488"),
+            (r#"{"orderId":1,"symbol":"HYPEUSDT","status":"EXPIRED","clientOrderId":"x"}"#, "reject", ""), // post-only
+            (r#"{"code":-4164,"msg":"Order's notional must be no smaller than 5"}"#, "reject", "-4164"),
+            (r#"{"orderId":1,"symbol":"HYPEUSDT","status":"FILLED","clientOrderId":"x"}"#, "unknown", "fill status"),
+            ("not json", "unknown", "unparseable"),
+            (r#"{"status":"NEW","clientOrderId":"x"}"#, "unknown", "missing orderId"),
+        ] {
+            let (id, kind, detail) = match classify_place("x", body) {
+                ExecEvent::PlaceAck { client_id, venue_order_id } => (client_id, "ack", venue_order_id),
+                ExecEvent::PlaceReject { client_id, reason } => (client_id, "reject", reason),
+                ExecEvent::PlaceUnknown { client_id, reason } => (client_id, "unknown", reason),
+                other => panic!("{body}: {other:?}"),
+            };
+            assert_eq!((id.as_str(), kind), ("x", expected), "{body}");
+            assert!(detail.contains(why), "{body}: {detail}");
         }
     }
 

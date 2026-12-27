@@ -188,27 +188,6 @@ mod tests {
     }
 
     #[test]
-    fn crossed_detection() {
-        let b = OrderBook::from_levels(
-            vec![(dec!(101), dec!(1))],
-            vec![(dec!(100), dec!(1))],
-            ts(),
-            ts(),
-        );
-        assert!(b.is_crossed());
-    }
-
-    #[test]
-    fn truncates_to_max_levels() {
-        let many_bids: Vec<(Decimal, Decimal)> = (0..30)
-            .map(|i| (dec!(100) - Decimal::from(i) * dec!(0.1), dec!(1)))
-            .collect();
-        let b = OrderBook::from_levels(many_bids, vec![(dec!(101), dec!(1))], ts(), ts());
-        assert_eq!(b.bids.len(), MAX_BOOK_LEVELS);
-        assert_eq!(b.best_bid().unwrap().px, dec!(100.0));
-    }
-
-    #[test]
     fn truncation_keeps_best_levels_from_unsorted_input() {
         let mut bids: Vec<(Decimal, Decimal)> = (0..30)
             .map(|i| (dec!(90) + Decimal::from(i) * dec!(0.1), dec!(1)))

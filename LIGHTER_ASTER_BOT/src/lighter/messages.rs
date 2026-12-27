@@ -424,6 +424,10 @@ mod tests {
         ] {
             assert_eq!(classify_book_update(Some(begin), Some(end), None, Some(last), None), expected);
         }
+        // Without nonces the offsets decide; without either nothing does.
+        for (offset, expected) in [(11, Apply), (10, SkipStale), (12, Gap)] {
+            assert_eq!(classify_book_update(None, None, Some(offset), None, Some(10)), expected);
+        }
         assert_eq!(classify_book_update(None, None, None, None, None), Gap);
     }
 
@@ -447,17 +451,6 @@ mod tests {
         assert!(!RemoteOrder::default().is_terminal());
     }
 
-
-    #[test]
-    fn parse_orderbook_snapshot() {
-        let raw = r#"{"type":"subscribed/order_book","offset":405053,
-            "order_book":{"bids":[{"price":"64820.2","size":"0.00051"}],
-            "asks":[{"price":"64820.3","size":"0.19283"}],"offset":405053}}"#;
-        let m: OrderBookMsg = serde_json::from_str(raw).unwrap();
-        assert!(m.is_snapshot());
-        assert_eq!(m.effective_offset(), Some(405053));
-        assert_eq!((m.order_book.bids[0].price.as_str(), m.order_book.bids[0].size.as_str()), ("64820.2", "0.00051"));
-    }
 
     #[test]
     fn borrowed_orderbook_msg_matches_owned() {

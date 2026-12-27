@@ -372,36 +372,17 @@ mod tests {
     }
 
     #[test]
-    fn dedup_falls_back_to_cum_qty_without_trade_id() {
-        let mut d = FillDedup::new();
-        let a = fill("100", "", dec!(0.3), dec!(0.3));
-        let b = fill("100", "", dec!(0.2), dec!(0.5)); // same order, new cumulative
-        assert!(d.observe(&a));
-        assert!(d.observe(&b)); // distinct cumulative => distinct fill
-        assert!(!d.observe(&a)); // a repeated again => deduped
-    }
-
-    #[test]
-    fn sentinel_trade_id_zero_is_not_a_reliable_key() {
-        // A sentinel "0"/"-1" trade id must be treated as ABSENT, so two distinct partials with
-        // trade_id "0" are keyed by cumulative qty (distinct) — not collapsed onto one Trade key
-        // (which would DROP the second, unhedged).
-        let mut d = FillDedup::new();
-        let a = fill("100", "0", dec!(0.3), dec!(0.3));
-        let b = fill("100", "0", dec!(0.2), dec!(0.5)); // same order + sentinel tid, NEW cumulative
-        assert!(matches!(FillKey::of(&a), FillKey::CumQty { .. }), "sentinel tid must fall back to CumQty");
-        assert!(d.observe(&a));
-        assert!(d.observe(&b), "distinct cumulative with sentinel tid must NOT be deduped away");
-    }
-
-    #[test]
-    fn hedge_lifecycle_forward_path() {
-        let mut h = HedgeIntent::with_qty(Cloid::hedge("t", "BTC", 1), "BTC".into(), Side::Sell, dec!(0.5), dec!(100), 0);
-        h.mark_submitted(10);
-        assert_eq!(h.state, HedgeState::Submitted);
-        assert_eq!(h.attempts, 1);
-        h.mark_reconciled();
-        assert!(h.state.is_resolved());
+    fn a_fill_without_a_real_trade_id_is_keyed_by_its_cumulative_quantity() {
+        // Two partials with an empty or sentinel trade id are two fills: collapsed onto one Trade
+        // key, the second would be dropped unhedged.
+        for tid in ["", "0", "-1"] {
+            let mut d = FillDedup::new();
+            let a = fill("100", tid, dec!(0.3), dec!(0.3));
+            let b = fill("100", tid, dec!(0.2), dec!(0.5)); // same order, NEW cumulative
+            assert!(matches!(FillKey::of(&a), FillKey::CumQty { .. }), "{tid:?}");
+            assert!(d.observe(&a) && d.observe(&b), "{tid:?}: distinct cumulatives are distinct fills");
+            assert!(!d.observe(&a), "{tid:?}: a repeat is not");
+        }
     }
 
     #[test]

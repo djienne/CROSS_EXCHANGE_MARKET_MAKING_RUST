@@ -108,36 +108,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_snapshot() {
-        let h = LatencyHistogram::new();
-        let s = h.snapshot();
-        assert_eq!(s.count, 0);
-        assert_eq!(s.p50_us, 0);
-    }
-
-    #[test]
-    fn single_sample() {
-        let h = LatencyHistogram::new();
-        h.record(500); // 500 ns → bucket [0] (< 1µs)
-        let s = h.snapshot();
-        assert_eq!(s.count, 1);
-        assert_eq!(s.p50_us, 1); // upper bound of bucket 0 is 1µs
-    }
-
-    #[test]
-    fn mixed_samples() {
-        let h = LatencyHistogram::new();
-        // 80 samples at 500ns (bucket 0: <1µs), 20 at 5ms (bucket 12: <10ms, since 5M is NOT <5M)
-        for _ in 0..80 {
-            h.record(500);
+    fn percentiles_are_the_upper_bound_of_their_bucket() {
+        // 500 ns is in the <1 us bucket, 5 ms in the <10 ms one, 200 ms past the last (100 ms).
+        for (samples, count, p50_us, p99_us) in [
+            (vec![], 0, 0, 0),
+            (vec![500; 1], 1, 1, 1),
+            ([vec![500; 80], vec![5_000_000; 20]].concat(), 100, 1, 10_000),
+            (vec![200_000_000], 1, 100_000, 100_000),
+        ] {
+            let h = LatencyHistogram::new();
+            samples.iter().for_each(|&ns| h.record(ns));
+            let s = h.snapshot();
+            assert_eq!((s.count, s.p50_us, s.p99_us), (count, p50_us, p99_us));
         }
-        for _ in 0..20 {
-            h.record(5_000_000);
-        }
-        let s = h.snapshot();
-        assert_eq!(s.count, 100);
-        assert_eq!(s.p50_us, 1);       // 50th pct in the 500ns bucket
-        assert_eq!(s.p99_us, 10_000);  // 99th pct: 5M ns >= 5M boundary → lands in <10ms bucket
     }
 
     #[test]
@@ -147,13 +130,5 @@ mod tests {
         h.reset();
         let s = h.snapshot();
         assert_eq!(s.count, 0);
-    }
-
-    #[test]
-    fn overflow_bucket() {
-        let h = LatencyHistogram::new();
-        h.record(200_000_000); // 200ms → overflow
-        let s = h.snapshot();
-        assert_eq!(s.p50_us, 100_000);
     }
 }

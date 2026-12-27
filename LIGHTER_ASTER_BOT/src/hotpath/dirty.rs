@@ -64,24 +64,6 @@ mod tests {
     }
 
     #[test]
-    fn mark_and_take_returns_exact_indices() {
-        let d = DirtyMarkets::new(8);
-        d.mark(MarketIdx(1));
-        d.mark(MarketIdx(3));
-        d.mark(MarketIdx(5));
-        let got = take_all(&d);
-        assert_eq!(got, vec![MarketIdx(1), MarketIdx(3), MarketIdx(5)]);
-    }
-
-    #[test]
-    fn take_clears_bits() {
-        let d = DirtyMarkets::new(8);
-        d.mark(MarketIdx(2));
-        take_all(&d);
-        assert!(take_all(&d).is_empty());
-    }
-
-    #[test]
     fn take_into_reuses_caller_buffer() {
         let d = DirtyMarkets::new(8);
         let mut buf = Vec::with_capacity(8);
@@ -114,11 +96,5 @@ mod tests {
         }
         let got: std::collections::HashSet<u16> = take_all(&d).into_iter().map(|m| m.0).collect();
         assert_eq!(got.len(), 64);
-    }
-
-    #[test]
-    fn empty_take_returns_nothing() {
-        let d = DirtyMarkets::new(16);
-        assert!(take_all(&d).is_empty());
     }
 }
