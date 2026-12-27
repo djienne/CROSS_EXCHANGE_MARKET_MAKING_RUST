@@ -2,10 +2,12 @@
 //! XEMM strategies? `collect` records the moments that matter from public feeds; `report` scores
 //! them with simplified bot-derived rules. Public data only, no credentials, no orders.
 
+mod book;
 mod collect;
 mod config;
 mod feeds;
 mod hyperliquid;
+mod raw;
 mod report;
 mod store;
 mod universe;
@@ -40,6 +42,8 @@ enum Command {
         #[arg(long, default_value = "data")]
         out: PathBuf,
     },
+    /// Run raw books through the recorder: past days under this version's rules.
+    Backfill(raw::Args),
     /// Rank the pairs from the data in `data`.
     Report(report::Args),
 }
@@ -66,6 +70,7 @@ async fn main() -> Result<()> {
             println!("{} pairs; same name, different price (skipped): {mismatched:?}", pairs.len());
         }
         Command::Collect { out } => collect::run(cfg, out, stop_on_signals()).await?,
+        Command::Backfill(args) => raw::backfill(&cfg, &args)?,
         Command::Report(args) => report::run(&cfg.report, &args)?,
     }
     Ok(())

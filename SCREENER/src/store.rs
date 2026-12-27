@@ -18,7 +18,7 @@ use anyhow::{Context, Result};
 const QUEUE: usize = 100_000;
 const FLUSH: Duration = Duration::from_secs(30);
 /// A flush also happens once this much is buffered.
-const MAX_BUFFER: usize = 8 << 20;
+pub const MAX_BUFFER: usize = 8 << 20;
 /// zstd level: 19 costs a few ms per 30 s flush and writes ~8% less than 15.
 const LEVEL: i32 = 19;
 
@@ -82,13 +82,13 @@ fn write(path: &Path, header: Vec<String>, rx: Receiver<Msg>) -> Result<()> {
     }
 }
 
-fn push(buffer: &mut Vec<u8>, line: &str) {
+pub fn push(buffer: &mut Vec<u8>, line: &str) {
     buffer.extend_from_slice(line.as_bytes());
     buffer.push(b'\n');
 }
 
 /// Appends `buffer` to `path` as one zstd frame.
-fn flush(path: &Path, buffer: &mut Vec<u8>) -> Result<()> {
+pub fn flush(path: &Path, buffer: &mut Vec<u8>) -> Result<()> {
     if buffer.is_empty() {
         return Ok(());
     }

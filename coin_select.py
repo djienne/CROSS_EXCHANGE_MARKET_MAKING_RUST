@@ -5,15 +5,15 @@
   python coin_select.py --show   # the last review (`python vps.py check` prints it too)
 
 `python vps.py pull` runs it daily. Each Lighter/Hyperliquid pair is replayed over the last DAYS days
-with the live bot's rules (SCREENER report, `--set` below), the public hourly funding of what it held
+with the live bot's rules (SCREENER/screener.toml), the public hourly funding of what it held
 is added, and a coin scores its mean $/day without its best day. ALERT: the same coin leads two days
 running by over EDGE_USD_DAY what the live coin made, on paper or for real, and zero. Every review is
 one line of LOG. Nothing is traded, unless vps.env holds AUTO_SWITCH=1: an alert then runs `vps.py live
 switch`, if the live bot is up and has kept its coin for DAYS days.
 
 Why shadow only: over 27 days (2026-11-29 to 12-25) one thin coin (XTEN) made nearly all of what any
-switching rule gained; without it, switching did not beat staying. Paper flatters: on HYPE without
-confirm_ms, 2026-12-12 to 12-25, it kept 5.7 bps a trade where the dry run lost 0.2.
+switching rule gained; without it, switching did not beat staying. How close the paper comes to real
+trades: SCREENER/README.md.
 """
 from __future__ import annotations
 
@@ -32,9 +32,6 @@ DAYS = 7
 EDGE_USD_DAY = 0.15
 # Coins whose funding is fetched, by score before funding (two requests a coin).
 SHORTLIST = 10
-# bot.toml: CASHCAT-LH's clip and confirm_ms; the position its $25 margin buffer leaves on ~$113 a
-# venue; $130 at the top of book, the depth the collector records ($20 x 6.5).
-RULES = ["report.clip_usd=20", "report.depth_multiple=6.5", "report.taker.confirm_ms=500", "report.taker.max_position_usd=90"]
 # The bot refuses a coin whose size step is worth more ([taker.risk] max_position_mismatch_usd).
 MAX_STEP_USD = 3
 LOG = vps.ROOT / "LIGHTER_ASTER_BOT" / "runs" / "coin_select.jsonl"
@@ -129,7 +126,7 @@ def live_actual(market, since):
 
 def review(day):
     first = day - timedelta(days=DAYS - 1)
-    out = subprocess.run(["docker", "compose", "run", "--rm", "-T", "report", *(x for rule in RULES for x in ("--set", rule)), "--json", "--taker-only",
+    out = subprocess.run(["docker", "compose", "run", "--rm", "-T", "report", "--json", "--taker-only",
                           "--data", "data-tokyo", "--pairs", "L-H:", "--since", str(first.date()), "--until", str(day.date())],
                          cwd=vps.ROOT / "SCREENER", check=True, capture_output=True, text=True).stdout
     live = vps.LIVE_MARKET.removesuffix("-LH")
@@ -139,6 +136,8 @@ def review(day):
     # Two days short of the window is too little to judge. A k coin counts thousands on one venue.
     pairs = {p["pair"][4:]: p["taker_gated"] for p in json.loads(out)["pairs"] if p["days"] >= DAYS - 2}
     pairs = {c: t for c, t in pairs.items() if c == live or (step_usd.get(c, 99) <= MAX_STEP_USD and not re.match("k[A-Z]", c))}
+    if not pairs:
+        return None
     best = sorted(pairs, key=lambda c: -score(pairs[c], {}, start))[:SHORTLIST]
     ids = {m["symbol"]: m["market_id"] for m in lighter("orderBooks")["order_books"]}
     scores = {c: round(score(pairs[c], funding(c, ids[c], start, start + DAYS * DAY), start), 4) for c in {*best, live} & {*pairs}}
@@ -154,7 +153,10 @@ def main():
     newest = max((p.name[:10] for p in (vps.ROOT / "SCREENER" / "data-tokyo").glob("*.screen.zst")), default=None)
     if newest is None or (done and done[-1]["day"] >= newest):
         return print(f"coin review: no day after {done[-1]['day'] if done else '-'}")
-    row = decide(review(datetime.strptime(newest, "%Y-%m-%d").replace(tzinfo=timezone.utc)), done[-1] if done else None)
+    row = review(datetime.strptime(newest, "%Y-%m-%d").replace(tzinfo=timezone.utc))
+    if row is None:
+        return print(f"coin review: under {DAYS - 2} days recorded yet in the screener's format (new on 2026-12-27)")
+    decide(row, done[-1] if done else None)
     LOG.parent.mkdir(exist_ok=True)
     with LOG.open("a") as f:
         f.write(json.dumps(row) + "\n")

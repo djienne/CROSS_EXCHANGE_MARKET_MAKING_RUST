@@ -1,7 +1,6 @@
 //! The pairs to watch: perps listed on two of Aster, Lighter and Hyperliquid, matched by name,
 //! confirmed by price and filtered by 24 h volume.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -50,33 +49,6 @@ pub struct Pair {
     pub right: Market,
     /// Right price = scale * left price; divide prices and multiply sizes on the right.
     pub scale: f64,
-}
-
-/// Old files used unqualified Lighter symbols. There is no HIP-3 namespace in this screener.
-pub fn qualified(name: &str) -> Cow<'_, str> {
-    if name.contains(':') { name.into() } else { format!("A-L:{name}").into() }
-}
-
-/// Only the reader knows the old schema. Existing compressed files are never rewritten.
-pub fn read_pairs(text: &str) -> Result<Vec<Pair>> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Stored {
-        Current(Pair),
-        Legacy { name: String, aster: String, lighter_id: u32, scale: f64, aster_subtypes: Vec<String>, aster_volume_usd: f64, lighter_volume_usd: f64 },
-    }
-    serde_json::from_str::<Vec<Stored>>(text)?.into_iter().map(|p| {
-        let p = match p {
-            Stored::Current(p) => p,
-            Stored::Legacy { name, aster, lighter_id, scale, aster_subtypes, aster_volume_usd, lighter_volume_usd } => Pair {
-                name: qualified(&name).into(), scale,
-                left: Market { venue: Venue::Aster, symbol: aster, id: None, subtypes: aster_subtypes, volume_usd: aster_volume_usd },
-                right: Market { venue: Venue::Lighter, symbol: name, id: Some(lighter_id), subtypes: vec![], volume_usd: lighter_volume_usd },
-            },
-        };
-        ensure!(p.scale.is_finite() && p.scale > 0.0 && p.left.venue != p.right.venue, "invalid pair {}", p.name);
-        Ok(p)
-    }).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -133,7 +105,7 @@ pub fn match_pairs(aster: &[AsterListing], lighter: &[LighterListing], cfg: &Col
         }
         if always(cfg, s) || a.volume_usd.min(l.volume_usd) >= cfg.min_volume_usd {
             pairs.push(Pair {
-                name: qualified(s).into(),
+                name: format!("A-L:{s}"),
                 left: Market { venue: Venue::Aster, symbol: a.symbol.clone(), id: None, subtypes: a.subtypes.clone(), volume_usd: a.volume_usd },
                 right: Market { venue: Venue::Lighter, symbol: s.clone(), id: Some(l.id), subtypes: vec![], volume_usd: l.volume_usd },
                 scale,
@@ -249,6 +221,7 @@ pub async fn discover(cfg: &Collect) -> Result<(Vec<Pair>, Vec<(String, f64)>)> 
         async move { anyhow::Ok(request.send().await?.error_for_status()?.text().await?) }
     };
     let aster = async {
+        if !cfg.routes.iter().any(|r| r.contains('A')) { return Ok(Vec::new()); }
         let info: ExchangeInfo = serde_json::from_str(&get(format!("{ASTER_REST}/fapi/v3/exchangeInfo")).await?).context("Aster exchangeInfo")?;
         let tickers: Vec<AsterTicker> = serde_json::from_str(&get(format!("{ASTER_REST}/fapi/v3/ticker/24hr")).await?).context("Aster ticker/24hr")?;
         let tickers: HashMap<String, AsterTicker> = tickers.into_iter().map(|t| (t.symbol.clone(), t)).collect();
@@ -290,6 +263,7 @@ pub async fn discover(cfg: &Collect) -> Result<(Vec<Pair>, Vec<(String, f64)>)> 
         }
         Err(e) => tracing::warn!("Hyperliquid discovery unavailable; collecting Aster/Lighter only: {e:#}"),
     }
+    pairs.retain(|p| cfg.routes.iter().any(|r| p.name.starts_with(&format!("{r}:"))));
     ensure!(!pairs.is_empty(), "no eligible pairs on available venues");
     Ok((pairs, mismatched))
 }
@@ -323,7 +297,7 @@ mod tests {
             lighter("DOGE", 3, 0.2, 9e6),
             lighter("ZZZ", 99, 1.0, 9e6),
         ];
-        let cfg = |max_pairs, always: &[&str]| Collect { min_volume_usd: 200_000.0, max_pairs, always: always.iter().map(|c| c.to_string()).collect() };
+        let cfg = |max_pairs, always: &[&str]| Collect { routes: vec![], min_volume_usd: 200_000.0, max_pairs, always: always.iter().map(|c| c.to_string()).collect() };
         let (pairs, mismatched) = match_pairs(&a, &l, &cfg(10, &[]));
         let names: Vec<(&str, &str, f64)> = pairs.iter().map(|p| (p.right.symbol.as_str(), p.left.symbol.as_str(), p.scale)).collect();
         // Ordered by the smaller venue volume: HYPE 24M, NOT 2M, SKHYNIX 1M; DOGE's Aster side is thin.
@@ -344,7 +318,7 @@ mod tests {
         let market = |venue, symbol: &str, price| (Market { venue, symbol: symbol.into(), id: Some(1), subtypes: vec![], volume_usd: 300_000.0 }, price);
         let a = [market(Venue::Aster, "PEPEUSDT", 0.00001), market(Venue::Aster, "BTCUSDT", 60000.0)];
         let l = [market(Venue::Lighter, "1000PEPE", 0.01), market(Venue::Lighter, "BTC", 6.0)];
-        let cfg = Collect { min_volume_usd: 200_000.0, max_pairs: 100, always: vec![] };
+        let cfg = Collect { routes: vec![], min_volume_usd: 200_000.0, max_pairs: 100, always: vec![] };
         let (ap, _) = match_hyperliquid(&a, &hl, &cfg);
         let (lp, skipped) = match_hyperliquid(&l, &hl, &cfg);
         assert_eq!((ap.len(), lp.len(), skipped.len()), (2, 1, 1));

@@ -4,10 +4,19 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{ensure, Result};
 use serde::Deserialize;
 
-use crate::collect::{Bbo, Event, Leg};
+use crate::book::Bbo;
+use crate::collect::{Event, Leg};
 
 #[derive(Deserialize)]
 struct Level { px: String, sz: String }
+
+type Levels = [Vec<(f64, f64)>; 2];
+
+fn levels(sides: [Vec<Level>; 2]) -> Result<Levels> {
+    let side = |rows: Vec<Level>| rows.iter().map(|l| Ok((l.px.parse()?, l.sz.parse()?))).collect::<Result<Vec<(f64, f64)>>>();
+    let [bids, asks] = sides;
+    Ok([side(bids)?, side(asks)?])
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "channel", content = "data")]
@@ -18,7 +27,8 @@ enum Frame {
     Book { coin: String, time: i64, levels: [Vec<Level>; 2] },
     #[serde(rename = "trades")]
     Trades(Vec<Print>),
-    #[serde(rename = "subscriptionResponse", alias = "hubStatus")]
+    // activeAssetCtx: the bot's tapes hold it (`backfill`).
+    #[serde(rename = "subscriptionResponse", alias = "hubStatus", alias = "activeAssetCtx")]
     Subscribed(serde::de::IgnoredAny),
     #[serde(other)]
     Other,
@@ -27,11 +37,17 @@ enum Frame {
 #[derive(Deserialize)]
 struct Print { coin: String, time: i64, tid: u64, px: String, sz: String, side: String }
 
+/// A snapshot further behind the touch than this has stopped coming (the bot's limit).
+const DEPTH_KEPT_MS: i64 = 2_000;
+
 #[derive(Default)]
 struct MarketState {
     first_book: i64,
     last_book: i64,
     received: i64,
+    /// The last l2Book (5 levels every ~0.5 s) and its time: what a newer bbo has behind it.
+    depth: Levels,
+    depth_time: i64,
     /// One minute is enough for within-session retransmits; reconnect history is filtered by
     /// the first book's exchange time. No growing lifetime trade-ID set.
     seen: HashSet<(i64, u64)>,
@@ -51,8 +67,8 @@ impl Feed {
     pub fn events(&mut self, text: &str, index: &HashMap<String, usize>, now: i64) -> Result<Vec<Event>> {
         let mut events = Vec::new();
         let book = match serde_json::from_str::<Frame>(text)? {
-            Frame::Bbo { coin, time, bbo } => Some((coin, time, bbo)),
-            Frame::Book { coin, time, levels: [bids, asks] } => Some((coin, time, [bids.into_iter().next(), asks.into_iter().next()])),
+            Frame::Bbo { coin, time, bbo: [bid, ask] } => Some((coin, time, [Vec::from_iter(bid), Vec::from_iter(ask)], false)),
+            Frame::Book { coin, time, levels } => Some((coin, time, levels, true)),
             Frame::Trades(trades) => {
                 for t in trades {
                     let Some(&pair) = index.get(&t.coin) else { continue };
@@ -77,18 +93,21 @@ impl Feed {
             }
             Frame::Subscribed(_) | Frame::Other => None,
         };
-        if let Some((coin, time, levels)) = book {
+        if let Some((coin, time, sides, deep)) = book {
             let Some(&pair) = index.get(&coin) else { return Ok(events) };
             ensure!(time > 0, "missing Hyperliquid book time");
             let state = self.markets.entry(pair).or_default();
             if time < state.last_book { return Ok(events); }
-            let bbo = match levels {
-                [Some(b), Some(a)] => {
-                    let bbo = Bbo { bid: b.px.parse()?, bid_size: b.sz.parse()?, ask: a.px.parse()?, ask_size: a.sz.parse()? };
-                    if bbo.known() && bbo.bid_size.is_finite() && bbo.bid_size > 0.0 && bbo.ask_size.is_finite() && bbo.ask_size > 0.0 { bbo } else { Bbo::default() }
-                }
-                _ => Bbo::default(),
-            };
+            let mut now_at = levels(sides)?;
+            if deep {
+                (state.depth, state.depth_time) = (now_at.clone(), time);
+            } else if let ([Some(&bid), Some(&ask)], true) = ([now_at[0].first(), now_at[1].first()], time - state.depth_time <= DEPTH_KEPT_MS) {
+                // As the bot's: the new touch, then the last snapshot's levels behind it.
+                now_at[0].extend(state.depth[0].iter().filter(|l| l.0 < bid.0));
+                now_at[1].extend(state.depth[1].iter().filter(|l| l.0 > ask.0));
+            }
+            let [bids, asks] = now_at;
+            let bbo = Bbo::of(bids, asks);
             if !bbo.known() { state.first_book = 0; }
             else if state.first_book == 0 { state.first_book = time; }
             state.last_book = time;
@@ -113,6 +132,7 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
 
     #[test]
     fn snapshots_replays_duplicates_and_quiet_books() {
@@ -140,5 +160,22 @@ mod tests {
         f.reset();
         assert!(f.events(&print(101, 5), &index, 50_002).unwrap().is_empty());
         assert!(f.events(&book(200).replace("99", "NaN"), &index, 50_003).unwrap().iter().all(|e| matches!(e, Event::Book { bbo, .. } if !bbo.known())));
+    }
+
+    #[test]
+    fn a_newer_touch_keeps_the_snapshots_levels_behind_it() {
+        let index = HashMap::from([("X".to_string(), 0)]);
+        let mut f = Feed::default();
+        let mut bbo = |text: &str| match f.events(text, &index, 0).unwrap()[..] { [Event::Book { bbo, .. }] => bbo, _ => panic!() };
+        // $198 of bids, $1,010 of asks.
+        let deep = bbo(r#"{"channel":"l2Book","data":{"coin":"X","time":1000,"levels":[[{"px":"100","sz":"1"},{"px":"98","sz":"1"}],[{"px":"101","sz":"10"}]]}}"#);
+        assert_eq!((deep.held(false), deep.price(false, 50.0)), (198.0, Some(100.0)));
+        // The 100 bid is gone and $49.5 stand at 99: 98 is still behind it.
+        let touch = |time: i64| format!(r#"{{"channel":"bbo","data":{{"coin":"X","time":{time},"bbo":[{{"px":"99","sz":"0.5"}},{{"px":"101","sz":"10"}}]}}}}"#);
+        let top = bbo(&touch(1100));
+        assert_eq!((top.bid, top.bid_size), (99.0, 0.5));
+        assert_eq!((top.held(false), top.price(false, 20.0)), (147.0, Some(99.0)));
+        assert!(top.price(false, 100.0).unwrap() < 98.8);
+        assert_eq!(bbo(&touch(3001)).held(false), 49.0, "a snapshot over 2 s older is no depth");
     }
 }

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use futures_util::{Sink, SinkExt, StreamExt};
+use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
@@ -35,13 +36,15 @@ pub enum Wire<'a> {
 }
 
 /// Follows `url` until `stop`. After each connect it sends `subscribe` (one message each, paced),
-/// then hands `on` every text frame, and `Wire::Closed` when a session ends.
-pub async fn follow(url: &str, label: &str, subscribe: &[String], stop: &CancellationToken, mut on: impl FnMut(Wire<'_>)) {
+/// then hands `on` every text frame, and `Wire::Closed` when a session ends. `resync` ends one: a
+/// book that missed an update needs a new snapshot.
+pub async fn follow(url: &str, label: &str, subscribe: &[String], stop: &CancellationToken, resync: &Notify, mut on: impl FnMut(Wire<'_>)) {
     let mut backoff = Duration::from_millis(500);
     loop {
         let started = Instant::now();
         let result = tokio::select! {
             result = session(url, subscribe, &mut on) => result,
+            _ = resync.notified() => Err(anyhow::anyhow!("a book lost its updates: subscribing again")),
             _ = stop.cancelled() => return,
         };
         if let Err(e) = result {

@@ -22,7 +22,7 @@ before extracting.
 
 Since 2026-10-10 the VPS collects and this PC stores (this PC's route to Tokyo stalls for tens of
 seconds): the dry runs, the tape recorder (`record --market HYPE`: Aster, Lighter and
-Hyperliquid, ~0.19 GB/day) and the screener's collector (full pair list, ~0.24 GB/day) run
+Hyperliquid, ~0.19 GB/day) and the screener's collector run
 permanently there and nowhere else, and a Windows scheduled task runs `pull` daily (VPS.md). Disk stays bounded: journald 200 MB, a daily timer gzips the dry run's logs past 1 GB and stops the collectors below 4 GB
 free, and `pull` deletes a VPS file only once copied, verified and KEEP_DAYS old.
 """
@@ -89,7 +89,7 @@ WantedBy=multi-user.target
 # {coins}: the live and dry-run coins, recorded whatever their volume. CASHCAT, live, fell under the
 # $200k floor on Lighter and went unrecorded from 2026-12-08 to 12-26.
 SCREENER_UNIT = """[Unit]
-Description=Pair screener collector (public data, full pair list)
+Description=Pair screener collector (public data)
 After=network-online.target
 Wants=network-online.target
 

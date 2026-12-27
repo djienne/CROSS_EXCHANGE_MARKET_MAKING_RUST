@@ -7,17 +7,23 @@
 # replay scenarios, and reverse-maker routes are exploratory (see README.md, Known limits).
 
 [collect]
-min_volume_usd = 200000   # 24 h quote volume required on BOTH venues (157-163 pairs on 2026-09-26)
-max_pairs      = 100      # per venue combination, the most liquid first
+# Lighter/Hyperliquid only since 2026-12-27 (the live bot's route); add "A-L", "A-H" for Aster's.
+routes         = ["L-H"]
+min_volume_usd = 10000    # 24 h quote volume required on BOTH venues (CASHCAT, live, had 37k on Lighter)
+max_pairs      = 150      # per venue combination, the most liquid first
 
 [report]
-clip_usd       = 13.0     # [taker.arb] desired_notional, [maker.quote] desired_notional
-depth_multiple = 10.0     # [taker.arb.depth_guard] liquidity_multiple, [maker.quote] depth_liquidity_multiple
+# The live market's order (CASHCAT-LH desired_notional). Any recording replays any order: clips of
+# $10.5 and up, as long as clip x depth_multiple (the depth the bot prices an opportunity over) is
+# at most $10,000. Raise [report.taker] max_position_usd with it.
+clip_usd       = 20.0
+depth_multiple = 10.0     # [taker.arb.depth_guard] liquidity_multiple
 lighter_tier   = "standard"
 # latency.perps.trading benchmark from AWS Tokyo (bot.toml [dry_run]): an Aster IOC takes effect
-# at ~0.9 x its 101 ms round trip; Lighter's round trip is 8 ms plus the tier's taker delay.
+# at ~0.9 x its 101 ms round trip. Lighter's is the live bot's: its CASHCAT orders filled 322 ms
+# after the decision (p50 to 2026-12-24; p10 310, p90 345), the tier's 300 ms taker delay included.
 aster_taker_ms = 100
-lighter_rtt_ms = 8
+lighter_rtt_ms = 22
 # A maker fill reaches the bot after the venue's private stream latency ([dry_run] mid-range).
 aster_fill_notice_ms   = 30
 lighter_fill_notice_ms = 15
@@ -57,12 +63,22 @@ gate_min_samples   = 50      # min_history_samples
 gate_extra_bps     = 0.5     # min_extra_bps
 sample_interval_ms = 1000    # sample_interval_ms
 cooldown_ms        = 60000   # [taker.arb] cooldown_ms
-max_position_usd   = 200.0   # [taker.risk] max_abs_position_notional_usd
+min_order_usd      = 10.5    # with less depth than clip x depth_multiple the bot trades down to this
+max_position_usd   = 90.0    # what the $25 margin buffer leaves the live account (~$113 a venue)
+max_book_age_ms    = 2000    # [taker.arb] max_book_staleness_ms: no trade on a book stamped longer ago
+# [taker.arb] max_lighter_slippage_bps: an order limited there finds nothing past it, and goes again
+# retry_ms later (live, 21 of 294 hedges to 2026-12-24, filled 1,343 ms after the decision, p50).
+max_slippage_bps   = 30.0
+retry_ms           = 820
 # [[taker.markets]] confirm_ms (CASHCAT-LH: 500; 0 = at once): orders wait for a hedge book stamped
 # that long after the gap was first seen. Arrival replay of v3+ data only (README.md).
-confirm_ms         = 0
+confirm_ms         = 500
+# [[taker.markets]] max_prior_move_bps (CASHCAT-LH: 40; 0 = off): no trade while either touch moved
+# over this toward the gap in the last 1.5 s.
+max_prior_move_bps = 40.0
 
 [report.xemm]
+enabled                = false   # 2026-12-27: the maker side is parked, its model kept
 # [maker.edge] min_net_profit 14 + slippage 1.5 + latency 2 + basis 1 + funding 0.
 required_bps           = 18.5
 min_touch_distance_bps = 18.0   # [maker.quote] min_aster_touch_distance_bps
@@ -81,19 +97,18 @@ sweep_bps = [5.0, 8.0, 10.0, 12.0, 15.0, 18.5, 22.0, 26.0, 30.0, 40.0, 50.0, 60.
 
 # Native perps, base tier without discounts. Fees checked 2026-09-26:
 # https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees
-# The 500 ms execution is close to the live bot's Tokyo IOCs (p50 518 ms, 2026-10-27); the other
-# delays are provisional. Compare --latency 0.5 / 1 / 2.
+# taker_ms is the live bot's: its CASHCAT orders filled 527 ms after the decision (p50 of 294 to
+# 2026-12-24; p5 454, p75 567); the other delays are provisional. Compare --latency 0.5 / 1 / 2.
 [report.hyperliquid]
 maker_bps = 1.5
 taker_bps = 4.5
-taker_ms = 500
+taker_ms = 525
 fill_notice_ms = 250
 quote_age_ms = 500
 
 # Feed-delay scenarios for `report --scenario <name>`: each venue's delay from the engine stamp the
 # collector records (Aster T, Lighter last_updated_at, Hyperliquid time) to the bot's view, ms. The
-# replay then runs on the venues' clocks; `--scenario host` rebuilds this host's own delays (the
-# arrival result: a check). Needs v4 data (2026-10-10 12:13Z on).
+# replay then runs on the venues' clocks (not with confirm_ms).
 # tokyo: the Tokyo VPS collector's book delays, p50 over its first hour (2026-10-10 12:18-13:26Z,
 # 144 pairs; p99 1.5 s / 0.15 s / 0.47 s). Lighter batches order_book every 50 ms; prints come
 # ~150 ms after the books on Aster and ~85 ms on Lighter, as here. This host: 163 / 131 / 362 ms.

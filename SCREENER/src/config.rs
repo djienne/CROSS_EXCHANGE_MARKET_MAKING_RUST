@@ -22,6 +22,8 @@ pub struct Config {
 pub struct Collect {
     pub min_volume_usd: f64,
     pub max_pairs: usize,
+    /// The venue combinations followed: A-L, A-H, L-H (A Aster, L Lighter, H Hyperliquid).
+    pub routes: Vec<String>,
     /// Coins followed whatever their volume or rank: those a bot trades (`--always`).
     #[serde(default)]
     pub always: Vec<String>,
@@ -125,13 +127,20 @@ pub struct Taker {
     pub gate_extra_bps: f64,
     pub sample_interval_ms: i64,
     pub cooldown_ms: i64,
+    pub min_order_usd: f64,
     pub max_position_usd: f64,
+    pub max_book_age_ms: i64,
+    pub max_slippage_bps: f64,
+    pub retry_ms: f64,
     pub confirm_ms: i64,
+    pub max_prior_move_bps: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Xemm {
+    /// Off: no prints recorded, no XEMM scored.
+    pub enabled: bool,
     pub required_bps: f64,
     pub min_touch_distance_bps: f64,
     pub max_quote_distance_bps: f64,
@@ -174,8 +183,9 @@ impl Report {
             h.taker_ms, h.fill_notice_ms, h.quote_age_ms, self.taker.margin_bps, self.xemm.required_bps, self.xemm.min_hedge_usd, self.xemm.max_position_usd];
         let delays = self.scenario.values().flat_map(|s| [s.aster_ms, s.lighter_ms, s.hyperliquid_ms]);
         ensure!(values.iter().copied().chain(self.xemm.sweep_bps.iter().copied()).chain(delays).all(|x| x.is_finite() && x >= 0.0), "fees, latencies, delays and thresholds must be finite and nonnegative (rebates require a different recording floor)");
-        ensure!(!self.scenario.contains_key("host"), "`host` is the built-in scenario of this host's delays");
-        ensure!(self.clip_usd > 0.0 && self.depth_multiple > 0.0 && self.xemm.quote_age_ms >= 0 && self.xemm.pending_age_ms >= 0, "invalid clip, depth, quote or pending age");
+        let [smallest, .., largest] = crate::book::LADDER_USD;
+        ensure!((smallest..=largest).contains(&self.depth_usd()), "clip_usd x depth_multiple is ${}; books are priced from ${smallest} to ${largest}", self.depth_usd());
+        ensure!(self.clip_usd >= self.taker.min_order_usd && self.depth_multiple >= 1.0 && self.xemm.quote_age_ms >= 0 && self.xemm.pending_age_ms >= 0, "invalid clip, depth, quote or pending age");
         Ok(())
     }
 
@@ -196,7 +206,7 @@ impl Report {
         }
     }
 
-    /// What a side needs at the top for the bot to trade it.
+    /// The depth the bot prices a side over.
     pub fn depth_usd(&self) -> f64 {
         self.depth_multiple * self.clip_usd
     }

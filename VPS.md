@@ -19,7 +19,7 @@ Disk use is ~0.5 GB/day (measured 2026-10-12 to 10-24), ~25 days of slack on the
 pull happens:
 
 - the tape 0.15-0.23 GB/day;
-- the screener 0.09-0.37 GB/day (median 0.24);
+- the screener: ~13 MB/day for HYPE, one of its busiest coins of ~75 (format of 2026-12-27);
 - the dry runs' logs in `runs/dry-run` (journals, book sanity, diagnostics, equity) ~75 MB/day
   for the three HYPE markets together (1 GB in 13.7 days to 2026-10-24, mostly HYPE's journal);
 - the live bot's `runs/` ~2 MB/day (11 MB of equity log in 6.7 days to 2026-11-02), never
@@ -103,8 +103,7 @@ lets an alert run it, if the live bot is up and has kept its coin for 7 days. Le
 ## Screener collector
 
 `python vps.py screener` builds the screener here, uploads it with the tracked `SCREENER/` files and (re)starts the pair
-screener's collector as `xemm-screener`, with the full pair list: 400 MB cap, niced below the dry
-run, enabled at boot. The coins of the live bot and the dry runs are always followed, whatever
+screener's collector as `xemm-screener`: 400 MB cap, niced below the dry run, enabled at boot. The coins of the live bot and the dry runs are always followed, whatever
 their volume (`--always`); `live start` updates that list when the live market changed. `pull`
 copies its files to `SCREENER/data-tokyo/` (git-ignored), which `python screener_summary.py`
 scores by default (SCREENER/README.md, "Files").
