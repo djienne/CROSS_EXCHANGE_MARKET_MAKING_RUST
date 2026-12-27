@@ -72,15 +72,13 @@ def funding(coin, market_id, start, end):
     return rates
 
 
-def score(taker, rates, start):
-    """Mean $/day over DAYS from `start` (ms) without the best day: the report's trades (`log`: time,
-    Lighter base bought, mid, cash), its inventory closed on the last day, and `rates` on what was held."""
-    days = [0.0] * DAYS
-    log = taker.get("log", [])
-    for t, _, _, cash in log:
-        days[(t - start) // DAY] += cash
-    days[-1] += taker["pnl_usd"] - sum(row[3] for row in log)
-    held = mid = i = 0
+def score(pair, rates, start):
+    """Mean $/day over DAYS from `start` (ms) without the best day: the report's daily results, and
+    `rates` on what was held: the Lighter base it began with (`opening`), then its trades (`log`:
+    time, base bought, mid)."""
+    days = [pair["best_by_day"].get(str(start // DAY + i), 0.0) for i in range(DAYS)]
+    log = pair["taker_gated"].get("log", [])
+    (held, mid), i = pair["taker_gated"]["opening"], 0
     for hour in sorted(rates):
         while i < len(log) and log[i][0] < hour * HOUR:
             held, mid, i = held + log[i][1], log[i][2], i + 1
@@ -134,7 +132,7 @@ def review(day):
     meta, prices = hyperliquid({"type": "metaAndAssetCtxs"})
     step_usd = {a["name"]: float(p["markPx"] or 0) / 10 ** a["szDecimals"] for a, p in zip(meta["universe"], prices)}
     # Two days short of the window is too little to judge. A k coin counts thousands on one venue.
-    pairs = {p["pair"][4:]: p["taker_gated"] for p in json.loads(out)["pairs"] if p["days"] >= DAYS - 2}
+    pairs = {p["pair"][4:]: p for p in json.loads(out)["pairs"] if p["days"] >= DAYS - 2}
     pairs = {c: t for c, t in pairs.items() if c == live or (step_usd.get(c, 99) <= MAX_STEP_USD and not re.match("k[A-Z]", c))}
     if not pairs:
         return None

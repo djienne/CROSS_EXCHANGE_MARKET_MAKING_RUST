@@ -18,9 +18,6 @@
 //!   venue); the leftover inventory closes as the taker's. Run in both directions with the bot's
 //!   settings (required edge, distance gate, skipped behind a thin maker top), and as a sweep of the
 //!   required edge without the gate.
-//! - **Timing.** By default the states and prints replay at their arrival here, as recorded.
-//!   `--scenario` rebuilds them on the venues' clocks (`timeline`): decisions and quotes on the bot's
-//!   view (each venue a constant delay after its stamp), fills and hedges on the venues' books.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -32,8 +29,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::book::Bbo;
-use crate::collect::{edge, Recording, Leg, PREROLL_MS, STALL_MS, TAIL_MS};
-use crate::config::{Report, Scenario};
+use crate::collect::{edge, Recording, Leg, FEED_MS, TAIL_MS};
+use crate::config::Report;
 use crate::universe::{self, Pair};
 
 #[derive(clap::Args)]
@@ -52,10 +49,6 @@ pub struct Args {
     /// Multiplies every latency: a sensitivity check (0 = none).
     #[arg(long, default_value_t = 1.0)]
     latency: f64,
-    /// Replays the books on the venues' clocks with a scenario's feed delays (`[report.scenario.*]`).
-    /// Default: arrival times here, as recorded.
-    #[arg(long)]
-    scenario: Option<String>,
     /// JSON instead of a table.
     #[arg(long)]
     json: bool,
@@ -98,6 +91,8 @@ struct Series {
     /// `R` marks: (time, leg, age).
     marks: Vec<(i64, Leg, i32)>,
     summaries: Vec<Value>,
+    /// The file's last `B` line read: the next one's empty fields are its.
+    last: Option<State>,
 }
 
 /// The last recorded state at or before `t`. Callers only ask within a recorded moment (at most
@@ -112,7 +107,10 @@ pub fn state_at(states: &[State], t: i64) -> Option<&State> {
 /// fill on average, the touch arrived here by then 4.6.
 fn venue_book(states: &[State], i: usize, leg: Leg, t: i64) -> Option<Bbo> {
     let k = leg as usize;
-    let recorded = states[i..].iter().take_while(|s| s.t <= states[i].t + TAIL_MS);
+    let end = states[i].t + TAIL_MS;
+    // Later than the tail surely holds: unknown (a retry at twice the latency after a quiet second).
+    if t + FEED_MS > end { return None; }
+    let recorded = states[i..].iter().take_while(|s| s.t <= end);
     let s = recorded.take_while(|s| s.t - s.age[k] as i64 <= t).last()?;
     Some(if k == 0 { s.a } else { s.l }).filter(Bbo::known)
 }
@@ -134,75 +132,6 @@ fn day(t: i64) -> i64 {
     t.div_euclid(86_400_000)
 }
 
-/// Where the replay places the books and prints (`--scenario`).
-#[derive(Clone, Copy)]
-enum Timing<'a> {
-    /// As recorded, at arrival here.
-    Arrival,
-    /// Rebuilt at the venue stamps plus a scenario's feed delays.
-    Delays(&'a Scenario),
-}
-
-/// The pair's books rebuilt from the venue stamps: as the bot sees them (`view`: each leg at its
-/// stamp plus its `delays` ms) and as they stood on the venues (`venue`), its prints at their
-/// stamps, and the ms left out around stalls. From an `R` mark a leg is unrecorded (NaN) until its
-/// next state.
-fn timeline(s: &Series, delays: [i64; 2]) -> (Vec<State>, Vec<State>, Vec<Trade>, i64) {
-    let unrecorded = Bbo { bid: f64::NAN, ask: f64::NAN, ..Bbo::default() };
-    // One leg's entries (time, arrival, line, book) in time order. On a tie a mark comes first: a
-    // state of its stamp and arrival is the one it marked, written later.
-    let leg = |k: usize, delay: i64| {
-        let marks = s.marks.iter().filter(|m| m.1 as usize == k).map(|&(t, _, age)| (t - age as i64 + delay, t, usize::MAX, unrecorded));
-        let states = s.states.iter().enumerate().map(|(i, st)| (st.t - st.age[k] as i64 + delay, st.t, i, if k == 0 { st.a } else { st.l }));
-        let mut entries: Vec<_> = marks.chain(states).collect();
-        entries.sort_by_key(|e| (e.0, e.1));
-        entries
-    };
-    // Both legs in time order; a line's two legs at one time make one state.
-    let merge = |legs: [Vec<(i64, i64, usize, Bbo)>; 2]| {
-        let (mut next, mut books, mut out) = ([0, 0], [Bbo::default(); 2], Vec::new());
-        while let Some(k) = (0..2).filter(|&k| next[k] < legs[k].len()).min_by_key(|&k| { let e = &legs[k][next[k]]; (e.0, e.1, e.2) }) {
-            let (t, _, line, book) = legs[k][next[k]];
-            (books[k], next[k]) = (book, next[k] + 1);
-            if let Some(&(_, _, _, other)) = legs[1 - k].get(next[1 - k]).filter(|e| e.0 == t && e.2 == line) {
-                (books[1 - k], next[1 - k]) = (other, next[1 - k] + 1);
-            }
-            out.push(State { t, a: books[0], l: books[1], age: [0, 0] });
-        }
-        out
-    };
-    let mut trades: Vec<Trade> = s.trades.iter().map(|tr| Trade { t: tr.t - tr.age as i64, ..*tr }).collect();
-    trades.sort_by_key(|tr| tr.t);
-    let mut view = merge([0, 1].map(|k| leg(k, delays[k])));
-    let venue = merge([0, 1].map(|k| leg(k, 0)));
-    // The collector pairs each leg's state with the other's of the pre-roll before (`changed`), which
-    // covers the scenario while the feeds here lag less than `STALL_MS` (and its delays differ by
-    // at most the rest of the pre-roll, `run`). Around a stall (`Summary::stalls`) it may have
-    // missed what the scenario trades: those spans, widened by the pre-roll, are left out (an
-    // unknown view, as in a gap, then the books in force again; no prints).
-    let mut stalls: Vec<(i64, i64)> = s.summaries.iter().filter_map(|w| w["stalls"].as_array()).flatten()
-        .filter_map(|r| Some((r[0].as_i64()? - PREROLL_MS, r[1].as_i64()? + PREROLL_MS))).collect();
-    stalls.sort_by_key(|r| r.0);
-    let mut spans: Vec<(i64, i64)> = Vec::new();
-    for r in stalls {
-        match spans.last_mut() {
-            Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
-            _ => spans.push(r),
-        }
-    }
-    let uncovered = spans.iter().map(|r| r.1 - r.0).sum();
-    let out = |t: i64| spans.partition_point(|r| r.0 <= t).checked_sub(1).is_some_and(|i| t < spans[i].1);
-    let unknown = State { t: 0, a: Bbo::default(), l: Bbo::default(), age: [0, 0] };
-    let edges: Vec<State> = spans.iter().flat_map(|r| [Some(State { t: r.0, ..unknown }), state_at(&view, r.1).map(|st| State { t: r.1, ..*st })]).flatten().collect();
-    for st in view.iter_mut().filter(|st| out(st.t)) {
-        (st.a, st.l) = (unknown.a, unknown.l);
-    }
-    view.extend(edges);
-    view.sort_by_key(|st| st.t);
-    trades.retain(|tr| !out(tr.t));
-    (view, venue, trades, uncovered)
-}
-
 /// Everything loaded: the pairs (as last listed), each one's series, and each file's recording.
 #[derive(Default)]
 struct Data {
@@ -216,6 +145,8 @@ struct Data {
     history_ms: i64,
     /// (group, groups): only the pairs of one `--pair-groups` pass; None for all.
     group: Option<(u64, u64)>,
+    /// The time of the file's last `B` line, any pair's.
+    now: i64,
     /// `--pairs` and `--taker-only`.
     prefix: String,
     taker_only: bool,
@@ -250,7 +181,12 @@ impl Data {
             let mut head = rest.splitn(3, '\t');
             let t = head.next().unwrap_or("");
             pair = head.next().with_context(|| format!("{file}: a {kind} line without its pair"))?;
-            if !self.mine(pair) || !self.reads(t.parse()?) {
+            if kind == "B" {
+                // A difference from the line before (`store::Packer`), or the time itself.
+                let time: i64 = t.parse()?;
+                self.now = if time.abs() < 100_000_000_000 { self.now + time } else { time };
+            }
+            if !self.mine(pair) || (kind != "B" && !self.reads(t.parse()?)) {
                 return Ok(());
             }
         }
@@ -270,17 +206,30 @@ impl Data {
             }
             "B" => {
                 ensure!(fields == 12, "{file}: a B line of {fields} fields, not 12");
-                let flags: u8 = f[7].parse()?;
-                // A side holding the recorded depth (`depth_flags`) gets an infinite size, the
-                // others none: `px * size >= depth_usd` answers as it did on the live book.
-                let size = |bit: u8| if flags >> bit & 1 == 1 { f64::INFINITY } else { 0.0 };
-                let book = |i: usize| -> Result<Bbo> {
-                    let mut b = Bbo { bid: f[3 + 2 * i].parse()?, bid_size: size(2 * i as u8), ask: f[4 + 2 * i].parse()?, ask_size: size(2 * i as u8 + 1), ..Bbo::default() };
-                    b.set_depth(f[10 + i])?;
-                    Ok(b)
-                };
-                let state = State { t: f[1].parse()?, a: book(0)?, l: book(1)?, age: [f[8].parse()?, f[9].parse()?] };
-                self.series(pair).states.push(state);
+                let (t, reads) = (self.now, self.reads(self.now));
+                let series = self.series(pair);
+                // Its empty fields are the pair's last line's, an empty age its last stamp's.
+                let mut s = series.last.unwrap_or(State { t, a: Bbo::default(), l: Bbo::default(), age: [0; 2] });
+                let [a, l] = [&mut s.a, &mut s.l];
+                for (field, price) in f[3..7].iter().zip([&mut a.bid, &mut a.ask, &mut l.bid, &mut l.ask]).filter(|(field, _)| !field.is_empty()) {
+                    *price = field.parse()?;
+                }
+                if !f[7].is_empty() {
+                    let flags: u8 = f[7].parse()?;
+                    // A side holding the recorded depth (`depth_flags`) gets an infinite size, the
+                    // others none: `px * size >= depth_usd` answers as it did on the live book.
+                    let size = |bit: u8| if flags >> bit & 1 == 1 { f64::INFINITY } else { 0.0 };
+                    [a.bid_size, a.ask_size, l.bid_size, l.ask_size] = [0, 1, 2, 3].map(size);
+                }
+                for (field, book) in f[10..12].iter().zip([a, l]).filter(|(field, _)| !field.is_empty()) {
+                    book.set_depth(field)?;
+                }
+                for (field, age) in f[8..10].iter().zip(&mut s.age) {
+                    *age = if field.is_empty() { (t - s.t) as i32 + *age } else { field.parse()? };
+                }
+                s.t = t;
+                series.last = Some(s);
+                if reads { series.states.push(s); }
             }
             "T" => {
                 ensure!(fields == 8, "{file}: a T line of {fields} fields, not 8");
@@ -425,6 +374,8 @@ pub struct TakerResult {
     /// before the inventory closes), their realized gross bps summed, and the gaps that cleared the
     /// gate but ended before `confirm_ms` confirmed them.
     pub by_direction: [(usize, f64, f64, usize); 2],
+    /// The left base held when the scored days begin, and the left mid then.
+    pub opening: (f64, f64),
     #[serde(skip)]
     pub by_day: BTreeMap<i64, f64>,
     /// With `--taker-only`, each trade: time (ms), left base bought (sold if negative), mid, its
@@ -441,17 +392,14 @@ pub struct TakerSim<'a> {
     pub depth_multiple: f64,
     /// Results count from then: before, the bot trades to have its inventory and its gate's samples.
     pub from: i64,
-    /// Right mid over left mid then, bps: what the inventory it came with was worth.
-    pub open_basis_bps: Option<f64>,
+    /// Right mid over left mid then, bps, and at the end of each day: what the inventory is valued at.
+    pub open_basis_bps: f64,
+    pub basis_bps: BTreeMap<i64, f64>,
     pub fee_a: f64,
     pub fee_l: f64,
     pub lag_a: i64,
     pub lag_l: i64,
     pub retry: i64,
-    /// Where the leftover inventory is closed: right mid vs left mid, bps.
-    pub close_basis_bps: Option<f64>,
-    /// `states` and `fills` were rebuilt from the stamps (`timeline`).
-    pub rebuilt: bool,
     /// `R` marks, on the clock of `states`: an unrecorded change there ends a held gap.
     pub marks: &'a [(i64, Leg, i32)],
 }
@@ -473,7 +421,8 @@ impl Gate {
     const BIN_BPS: f64 = 0.05;
 
     fn push(&mut self, t: i64, bps: f64) {
-        let bin = (bps / Self::BIN_BPS) as usize;
+        // Capped at 1,000 bps: a glitch price must not size the bins.
+        let bin = ((bps / Self::BIN_BPS) as usize).min(20_000);
         self.count.resize(self.count.len().max(bin + 1), 0);
         self.count[bin] += 1;
         self.below += (bin < self.at) as usize;
@@ -504,9 +453,9 @@ impl Gate {
     }
 }
 
-/// The bot's gated taker deciding on `states` (its view) and filling on the venues' books: the same
-/// states by their stamps, or `fills` when they were rebuilt.
-pub fn simulate_taker(states: &[State], fills: &[State], sim: &TakerSim) -> TakerResult {
+/// The bot's gated taker deciding on `states` as they arrived and filling on the venues' books: the
+/// same states by their stamps.
+pub fn simulate_taker(states: &[State], sim: &TakerSim) -> TakerResult {
     let rules = sim.rules;
     let window = (rules.gate_window_hours * 3.6e6) as i64;
     let mut r = TakerResult::default();
@@ -514,8 +463,12 @@ pub fn simulate_taker(states: &[State], fills: &[State], sim: &TakerSim) -> Take
     let (mut last_trade, mut last_sample) = (i64::MIN / 2, i64::MIN / 2);
     // Left base position (long: bought left, sold right) and cash.
     let (mut position, mut cash, mut volume, mut expected, mut realized) = (0.0f64, 0.0f64, 0.0, 0.0, 0.0);
-    // The first state from `from` on: its time, the left base held then and the left mid.
-    let mut opening = None::<(i64, f64, f64)>;
+    // The day running, what closing the inventory cost when it began, and the left mid now: each day
+    // earns its trades' cash less what that cost grew by, and a standing basis is not earned.
+    let (mut owed, mut mid_now) = (None::<(i64, f64)>, 0.0);
+    let cost = |position: f64, mid: f64, basis_bps: f64| position * mid * basis_bps / 1e4;
+    let basis_on = |day: i64| sim.basis_bps.range(..=day).next_back().map_or(sim.open_basis_bps, |b| *b.1);
+    let settle = |by_day: &mut BTreeMap<i64, f64>, (day, before): (i64, f64), after: f64| if after != before { *by_day.entry(day).or_default() += before - after };
     // The better way by expected net: (buy left?, its edge in bps, the order in USD).
     let opportunity = |s: &State, position: f64| {
         let mut best = None::<(bool, f64, f64)>;
@@ -541,7 +494,24 @@ pub fn simulate_taker(states: &[State], fills: &[State], sim: &TakerSim) -> Take
             if let Some((way, _, true)) = held.take() { r.by_direction[!way as usize].3 += 1; }
         }
         (mark, last) = (next, s.t);
-        if opening.is_none() && s.t >= sim.from && s.a.known() { opening = Some((s.t, position, s.a.mid())); }
+        if s.a.known() {
+            if s.t >= sim.from && owed.is_none_or(|o| day(s.t) > o.0) {
+                let now = match owed {
+                    None => {
+                        r.opening = (position, s.a.mid());
+                        cash = cost(position, s.a.mid(), sim.open_basis_bps);
+                        cash
+                    }
+                    Some(o) => {
+                        let after = cost(position, mid_now, basis_on(o.0));
+                        settle(&mut r.by_day, o, after);
+                        after
+                    }
+                };
+                owed = Some((day(s.t), now));
+            }
+            mid_now = s.a.mid();
+        }
         let until = states.get(i + 1).map_or(s.t + 1, |n| n.t.max(s.t + 1));
         let stamp = s.age.map(|age| s.t - age as i64);
         for t in (s.t..until).step_by(SCAN_MS as usize) {
@@ -572,21 +542,18 @@ pub fn simulate_taker(states: &[State], fills: &[State], sim: &TakerSim) -> Take
             }
             if !trade { continue; }
             (last_trade, held) = (t, None);
-            // A rebuilt timeline already stands on the venues' clocks, with its own `fills`.
-            let at = |leg: Leg, lag: i64| if sim.rebuilt {
-                state_at(fills, t + lag).map(|f| if leg == Leg::Left { f.a } else { f.l }).filter(Bbo::known)
-            } else {
-                venue_book(states, i, leg, t + lag)
-            };
             // Each order is limited to `max_slippage_bps` past the price decided on; past it, it finds
-            // nothing and goes again `retry` later, at the price then.
-            let price = |leg: Leg, lag: i64, buy: bool| {
-                let decided = if leg == Leg::Left { s.a } else { s.l }.price(buy, order * sim.depth_multiple)?;
-                let slipped = |p: f64| (p / decided - 1.0) * if buy { 1e4 } else { -1e4 } > rules.max_slippage_bps;
-                let first = at(leg, lag)?.price(buy, order);
-                if first.is_none_or(slipped) { at(leg, lag + sim.retry)?.price(buy, order).map(|p| (p, true)) } else { first.map(|p| (p, false)) }
-            };
-            let (Some((pa, late_a)), Some((pl, late_l))) = (price(Leg::Left, sim.lag_a, buy_left), price(Leg::Right, sim.lag_l, !buy_left)) else {
+            // nothing. If the other filled, it goes again `retry` later, at the price then; if
+            // neither did, nothing traded.
+            let legs = [(Leg::Left, s.a, sim.lag_a, buy_left), (Leg::Right, s.l, sim.lag_l, !buy_left)];
+            let first = legs.map(|(leg, book, lag, buy)| {
+                let decided = book.price(buy, order * sim.depth_multiple)?;
+                Some(venue_book(states, i, leg, t + lag)?.price(buy, order).filter(|p| (p / decided - 1.0) * if buy { 1e4 } else { -1e4 } <= rules.max_slippage_bps))
+            });
+            if first == [Some(None); 2] { continue; }
+            let late = first.contains(&Some(None));
+            let price = |k: usize| first[k]?.or_else(|| venue_book(states, i, legs[k].0, t + legs[k].2 + sim.retry)?.price(legs[k].3, order));
+            let (Some(pa), Some(pl)) = (price(0), price(1)) else {
                 r.unresolved += (t >= sim.from) as usize;
                 continue;
             };
@@ -598,7 +565,7 @@ pub fn simulate_taker(states: &[State], fills: &[State], sim: &TakerSim) -> Take
             position += signed;
             if t < sim.from { continue; }
             cash += net;
-            r.retried += (late_a || late_l) as usize;
+            r.retried += late as usize;
             volume += order;
             expected += edge * order;
             realized += gross / mid * 1e4 * order;
@@ -616,11 +583,12 @@ pub fn simulate_taker(states: &[State], fills: &[State], sim: &TakerSim) -> Take
     if r.trades > 0 {
         (r.order_usd, r.expected_bps, r.realized_bps) = (volume / r.trades as f64, expected / volume, realized / volume);
     }
-    let (clips, cost) = close(position, states, sim.close_basis_bps, sim.clip_usd, &mut r.by_day);
-    let (at, held, mid) = opening.unwrap_or_default();
-    let opened = held * mid * sim.open_basis_bps.unwrap_or(0.0) / 1e4;
-    if opened != 0.0 { *r.by_day.entry(day(at)).or_default() += opened; }
-    (r.inventory_clips, r.pnl_usd) = (clips, cash - cost + opened);
+    if let Some(o) = owed {
+        let after = cost(position, mid_now, basis_on(o.0));
+        settle(&mut r.by_day, o, after);
+        r.pnl_usd = cash - after;
+    }
+    r.inventory_clips = position * mid_now / sim.clip_usd;
     r
 }
 
@@ -679,8 +647,7 @@ pub struct XemmSim {
     pub close_basis_bps: Option<f64>,
 }
 
-/// As `simulate_taker`: quotes priced from `states`, hedges filled on `fills`.
-pub fn simulate_xemm(states: &[State], fills: &[State], trades: &[Trade], sim: &XemmSim) -> XemmResult {
+pub fn simulate_xemm(states: &[State], trades: &[Trade], sim: &XemmSim) -> XemmResult {
     let mut r = XemmResult { required_bps: sim.required_bps, ..Default::default() };
     let (mut last_fill, mut edge_sum, mut position) = (i64::MIN / 2, 0.0, 0.0f64);
     let books = |s: &State| match sim.maker {
@@ -745,7 +712,7 @@ pub fn simulate_xemm(states: &[State], fills: &[State], trades: &[Trade], sim: &
         let small = qty * reference < sim.min_hedge_usd;
         let flatten = small && position * signed >= 0.0;
         let exit = |s: &State| if flatten { books(s).0 } else { books(s).1 };
-        let Some(hedged) = state_at(fills, t + sim.notice + sim.hedge_lag).map(exit).filter(Bbo::known) else {
+        let Some(hedged) = state_at(states, t + sim.notice + sim.hedge_lag).map(exit).filter(Bbo::known) else {
             r.unresolved += 1;
             continue;
         };
@@ -782,7 +749,7 @@ pub struct Score {
     pub down_days: f64,
     /// The first and last 5-minute windows recorded, ms.
     pub span_ms: (i64, i64),
-    /// Days both venues were followed, less a scenario's left-out stall time: the $/day denominator.
+    /// Days both venues were followed: the $/day denominator.
     pub days: f64,
     pub left_usd_day: f64,
     pub right_usd_day: f64,
@@ -804,8 +771,6 @@ pub struct Score {
     pub best: &'static str,
     pub best_days_positive: usize,
     pub best_by_day: BTreeMap<i64, f64>,
-    /// With a scenario, the days left out around stalls here (`timeline`).
-    pub uncovered_days: f64,
 }
 
 fn sum(summaries: &[Value], key: &str) -> f64 {
@@ -821,45 +786,34 @@ fn weighted(summaries: &[Value], key: &str) -> Option<f64> {
     (w > 0.0).then(|| x / w)
 }
 
-fn score(cfg: &Report, latency: f64, pair: &Pair, series: &Series, from: i64, timing: Timing, taker_only: bool) -> Result<Score> {
+fn score(cfg: &Report, latency: f64, pair: &Pair, series: &Series, from: i64, taker_only: bool) -> Result<Score> {
     let lighter = cfg.lighter()?;
-    let built;
-    let (states, fills, trades, uncovered_days) = match timing {
-        Timing::Arrival => (&series.states[..], &series.states[..], &series.trades[..], 0.0),
-        Timing::Delays(s) => {
-            built = timeline(series, [&pair.left, &pair.right].map(|m| s.ms(m.venue).round() as i64));
-            (&built.0[..], &built.1[..], &built.2[..], built.3 as f64 / 86_400_000.0)
-        }
-    };
+    let (states, trades) = (&series.states[..], &series.trades[..]);
     let ms = |ms: f64| (ms * latency).round() as i64;
     let left = cfg.costs(&pair.left, lighter);
     let right = cfg.costs(&pair.right, lighter);
     let (fee_a, fee_l) = (left.taker_bps / 1e4, right.taker_bps / 1e4);
     let depth_usd = cfg.depth_usd();
-    // A scenario's left-out stall time is an unknown view, as a gap: not time both books were known.
-    // 2026-10-10 on this PC: 20% of Hyperliquid routes' time, 1% of Aster-Lighter's.
-    let days = (sum(&series.summaries, "up") / 86_400.0 - uncovered_days).max(0.0);
+    let days = sum(&series.summaries, "up") / 86_400.0;
     let per_day = |x: f64| if days > 0.0 { x / days } else { 0.0 };
     let close_basis_bps = series.summaries.iter().rev().find_map(|s| s["basis"].as_f64());
-    let open_basis_bps = series.summaries.iter().find_map(|s| s["basis"].as_f64());
+    let basis: Vec<(i64, f64)> = series.summaries.iter().filter_map(|s| Some((day(s["t"].as_i64()?), s["basis"].as_f64()?))).collect();
 
     let mut taker = simulate_taker(
         states,
-        fills,
         &TakerSim {
             rules: &cfg.taker,
             required_bps: cfg.taker_required_bps(pair, lighter),
             clip_usd: cfg.clip_usd,
             depth_multiple: cfg.depth_multiple,
             from,
-            open_basis_bps,
+            open_basis_bps: basis.first().map_or(0.0, |b| b.1),
+            basis_bps: basis.into_iter().collect(),
             fee_a,
             fee_l,
             lag_a: ms(left.taker_ms),
             lag_l: ms(right.taker_ms),
             retry: ms(cfg.taker.retry_ms),
-            close_basis_bps,
-            rebuilt: !matches!(timing, Timing::Arrival),
             marks: &series.marks,
         },
     );
@@ -883,15 +837,14 @@ fn score(cfg: &Report, latency: f64, pair: &Pair, series: &Series, from: i64, ti
             min_hedge_usd: cfg.xemm.min_hedge_usd,
             pending_age: cfg.xemm.pending_age_ms,
             quote_age: ms(own.quote_age_ms),
-            // On venue time a print is at its own stamp.
-            print_delay: if matches!(timing, Timing::Delays(_)) { 0 } else { own.print_delay_ms.round() as i64 },
+            print_delay: own.print_delay_ms.round() as i64,
             notice: ms(own.notice_ms),
             hedge_lag: ms(hedge.taker_ms),
             cooldown: cfg.xemm.cooldown_ms,
             max_position_usd: cfg.xemm.max_position_usd,
             close_basis_bps,
         };
-        simulate_xemm(states, fills, trades, &sim)
+        simulate_xemm(states, trades, &sim)
     };
     let best_of = |maker: Leg| {
         cfg.xemm.sweep_bps.iter().map(|&req| xemm(maker, req, None)).max_by(|x, y| x.pnl_usd.total_cmp(&y.pnl_usd)).unwrap_or_default()
@@ -920,7 +873,6 @@ fn score(cfg: &Report, latency: f64, pair: &Pair, series: &Series, from: i64, ti
         best: "",
         best_days_positive: 0,
         best_by_day: BTreeMap::new(),
-        uncovered_days,
     };
     let candidates = [
         ("taker", s.taker_gated.pnl_usd, &s.taker_gated.by_day),
@@ -970,27 +922,14 @@ pub fn run(cfg: &Report, args: &Args) -> Result<()> {
     let lighter = cfg.lighter()?;
     cfg.validate()?;
     ensure!(args.latency.is_finite() && args.latency >= 0.0, "latency must be finite and nonnegative");
-    let timing = match args.scenario.as_deref() {
-        None => Timing::Arrival,
-        Some(name) => {
-            let s = cfg.scenario.get(name).with_context(|| format!("no [report.scenario.{name}] in screener.toml"))?;
-            let d = [s.aster_ms, s.lighter_ms, s.hyperliquid_ms];
-            let spread = d.iter().copied().fold(f64::MIN, f64::max) - d.iter().copied().fold(f64::MAX, f64::min);
-            ensure!(spread <= (PREROLL_MS - STALL_MS) as f64, "scenario {name}: its delays differ by {spread} ms; the recording covers up to {} ms", PREROLL_MS - STALL_MS);
-            Timing::Delays(s)
-        }
-    };
-    // A scenario's view keeps no venue stamps (`timeline`).
-    ensure!(cfg.taker.confirm_ms <= 0 || matches!(timing, Timing::Arrival), "confirm_ms counts in the venue stamps of the arrival replay: score it without --scenario");
-    let (scores, stability, delays) = rank(&cfg, lighter, args, timing)?;
-    let scenario = match timing { Timing::Delays(s) => serde_json::to_value(s)?, _ => Value::String(args.scenario.clone().unwrap_or("arrival".into())) };
+    let (scores, stability, delays) = rank(&cfg, lighter, args)?;
 
     if args.json {
-        let out = serde_json::json!({ "lighter_tier": cfg.lighter_tier, "latency": args.latency, "confirm_ms": cfg.taker.confirm_ms, "scenario": scenario, "feed_delays_here": delays, "clip_usd": cfg.clip_usd, "max_position_usd": cfg.taker.max_position_usd, "hyperliquid_assumptions": cfg.hyperliquid, "ranking": "fixed strategies; sweeps exploratory", "funding_included": false, "stablecoin_parity_assumed": true, "day_to_day_rank_correlation": stability, "pairs": scores });
+        let out = serde_json::json!({ "lighter_tier": cfg.lighter_tier, "latency": args.latency, "confirm_ms": cfg.taker.confirm_ms, "feed_delays_here": delays, "clip_usd": cfg.clip_usd, "max_position_usd": cfg.taker.max_position_usd, "hyperliquid_assumptions": cfg.hyperliquid, "ranking": "fixed strategies; sweeps exploratory", "funding_included": false, "stablecoin_parity_assumed": true, "day_to_day_rank_correlation": stability, "pairs": scores });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
-    println!("Lighter {}, latency x{}, clip ${}, timing {scenario}; $/day while both books known. A=Aster L=Lighter H=Hyperliquid.", cfg.lighter_tier, args.latency, cfg.clip_usd);
+    println!("Lighter {}, latency x{}, clip ${}; $/day while both books known. A=Aster L=Lighter H=Hyperliquid.", cfg.lighter_tier, args.latency, cfg.clip_usd);
     for (venue, d) in &delays {
         println!("Feed delay here, venue stamp to arrival, p50/p99 ms: {venue:?} books {}/{}, prints {}/{} ({} / {} samples).",
             d["books"][0], d["books"][1], d["prints"][0], d["prints"][1], d["books"][2], d["prints"][2]);
@@ -1006,7 +945,7 @@ pub fn run(cfg: &Report, args: &Args) -> Result<()> {
         let d = |x: f64| x / s.days;
         let unresolved = t.unresolved + s.xemm_fixed.unresolved + s.xemm_reverse_fixed.unresolved;
         println!("{:<23} {:>5.2} {:>5.1} | {:>6.1} {:>6.0} {:>6} {:>7.2} | {:>6.1} {:>7.2} {:>6.1} {:>7.2} | {:>4} {:>7.2} {:>4} {:>7.2} | {:<19} {:>2}/{:<2} {:>5}",
-            s.pair, s.days, 100.0 * s.down_days / (s.days + s.down_days + s.uncovered_days), d(t.trades as f64), t.order_usd, kept, d(t.pnl_usd),
+            s.pair, s.days, 100.0 * s.down_days / (s.days + s.down_days), d(t.trades as f64), t.order_usd, kept, d(t.pnl_usd),
             d(s.xemm_fixed.fills as f64), d(s.xemm_fixed.pnl_usd), d(s.xemm_reverse_fixed.fills as f64), d(s.xemm_reverse_fixed.pnl_usd),
             s.xemm_best.required_bps, d(s.xemm_best.pnl_usd), s.xemm_reverse_best.required_bps, d(s.xemm_reverse_best.pnl_usd),
             s.best, s.best_days_positive, s.best_by_day.len(), unresolved);
@@ -1021,23 +960,18 @@ pub fn run(cfg: &Report, args: &Args) -> Result<()> {
     }
     let unresolved: usize = scores.iter().map(|s| s.taker_gated.unresolved + s.xemm_fixed.unresolved + s.xemm_reverse_fixed.unresolved).sum();
     if unresolved > 0 {
-        println!("{unresolved} fills met an unknown book (a connection gap) or an unrecorded one (with a scenario, also a quote older than the pre-roll before its print's arrival): their PnL is left out.");
+        println!("{unresolved} fills met an unknown book (a connection gap) or an unrecorded one: their PnL is left out.");
     }
     let unconfirmed: usize = scores.iter().flat_map(|s| s.taker_gated.by_direction).map(|d| d.3).sum();
     if unconfirmed > 0 {
         println!("{unconfirmed} taker gaps cleared the gate but ended before a hedge book stamped {} ms after they were first seen (confirm_ms): not traded.", cfg.taker.confirm_ms);
-    }
-    let uncovered: f64 = scores.iter().map(|s| s.uncovered_days).sum();
-    if uncovered > 0.0 {
-        let share = uncovered / scores.iter().map(|s| s.days + s.down_days + s.uncovered_days).sum::<f64>();
-        println!("{:.1}% of the pair time was around a feed here over {STALL_MS} ms late (a stall): left out.", 100.0 * share);
     }
     Ok(())
 }
 
 /// The scores, best first, the day-to-day rank correlation and the feed delays here, in
 /// `--pair-groups` passes.
-fn rank(cfg: &Report, lighter: &crate::config::LighterTier, args: &Args, timing: Timing) -> Result<(Vec<Score>, Option<f64>, BTreeMap<universe::Venue, Value>)> {
+fn rank(cfg: &Report, lighter: &crate::config::LighterTier, args: &Args) -> Result<(Vec<Score>, Option<f64>, BTreeMap<universe::Venue, Value>)> {
     let files = files(cfg, args)?;
     let bytes = files.iter().map(|f| Ok(std::fs::metadata(f)?.len())).sum::<Result<u64>>()?;
     // One coin asked for (`--pairs L-H:HYPE`) is one pass.
@@ -1054,7 +988,7 @@ fn rank(cfg: &Report, lighter: &crate::config::LighterTier, args: &Args, timing:
         }
         let empty = Series::default();
         let mine: Vec<&Pair> = data.pairs.values().filter(|p| data.mine(&p.name)).collect();
-        scores.extend(parallel(&mine, |p| score(cfg, args.latency, p, data.series.get(&p.name).unwrap_or(&empty), data.scored.map_or(i64::MIN, |s| s.0), timing, args.taker_only || !cfg.xemm.enabled))?);
+        scores.extend(parallel(&mine, |p| score(cfg, args.latency, p, data.series.get(&p.name).unwrap_or(&empty), data.scored.map_or(i64::MIN, |s| s.0), args.taker_only || !cfg.xemm.enabled))?);
         feed_ages(&data, &mut ages);
         for (name, s) in data.series {
             let days = up_days.entry(name).or_default();
@@ -1132,11 +1066,11 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::collect::{Collector, Event};
+    use crate::collect::{PREROLL_MS, Collector, Event};
     use crate::universe::{Market, Venue};
 
     fn args(dir: &Path, pair_groups: u64) -> Args {
-        Args { data: dir.into(), since: None, until: None, lighter: None, latency: 1.0, scenario: None, json: true, pair_groups: Some(pair_groups), pairs: String::new(), taker_only: false }
+        Args { data: dir.into(), since: None, until: None, lighter: None, latency: 1.0, json: true, pair_groups: Some(pair_groups), pairs: String::new(), taker_only: false }
     }
 
     fn cfg() -> Report {
@@ -1182,7 +1116,7 @@ mod tests {
     }
 
     fn sim(rules: &crate::config::Taker) -> TakerSim<'_> {
-        TakerSim { rules, required_bps: 6.0, clip_usd: 100.0, depth_multiple: 10.0, from: 0, open_basis_bps: None, fee_a: 4e-4, fee_l: 0.0, lag_a: 100, lag_l: 300, retry: 800, close_basis_bps: None, rebuilt: false, marks: &[] }
+        TakerSim { rules, required_bps: 6.0, clip_usd: 100.0, depth_multiple: 10.0, from: 0, open_basis_bps: 0.0, basis_bps: BTreeMap::new(), fee_a: 4e-4, fee_l: 0.0, lag_a: 100, lag_l: 300, retry: 800, marks: &[] }
     }
 
     /// States before 0 ms giving the gate one sample of each edge, bps, then none.
@@ -1208,7 +1142,7 @@ mod tests {
             State { t: 100_000, a, l: bbo(99.88, 99.90), age: [0, 0] },
         ]);
         let rules = rules(50);
-        let r = simulate_taker(&states, &states, &sim(&rules));
+        let r = simulate_taker(&states, &sim(&rules));
         assert_eq!(r.trades, 2);
         let qty = 100.0 / 100.01;
         // Cash: (100.10 - 100.02) + (100.00 - 99.90) per unit, less 4 bps on each Aster leg.
@@ -1223,9 +1157,9 @@ mod tests {
         // The 100.10 bid stamped 301 ms or later (arrived then or not) is not yet the venue's at the fill.
         let mut late = states.clone();
         (late[52].t, late[52].age) = (450, [450, 149]);
-        assert!((simulate_taker(&late, &late, &sim(&rules)).by_direction[0].2 - 0.10 / 100.01 * 1e4).abs() < 1e-9);
+        assert!((simulate_taker(&late, &sim(&rules)).by_direction[0].2 - 0.10 / 100.01 * 1e4).abs() < 1e-9);
         (late[52].t, late[52].age) = (450, [450, 150]);
-        assert!((simulate_taker(&late, &late, &sim(&rules)).by_direction[0].2 - 0.08 / 100.01 * 1e4).abs() < 1e-9);
+        assert!((simulate_taker(&late, &sim(&rules)).by_direction[0].2 - 0.08 / 100.01 * 1e4).abs() < 1e-9);
     }
 
     #[test]
@@ -1234,7 +1168,7 @@ mod tests {
         let run = |l: Bbo, rules: crate::config::Taker, clip_usd: f64| {
             let mut states = history([6.01; 50]);
             states.push(State { t: 0, a, l, age: [0, 0] });
-            simulate_taker(&states, &states, &TakerSim { clip_usd, ..sim(&rules) }).log.first().map(|t| ((t.1 * t.2).round(), (t.4 * 10.0).round() / 10.0, ((t.3 / t.1 / t.2 * 1e4 + 4.0) * 10.0).round() / 10.0))
+            simulate_taker(&states, &TakerSim { clip_usd, ..sim(&rules) }).log.first().map(|t| ((t.1 * t.2).round(), (t.4 * 10.0).round() / 10.0, ((t.3 / t.1 / t.2 * 1e4 + 4.0) * 10.0).round() / 10.0))
         };
         // Bids of $300 at 20 bps over Aster, then $3,000 at 10: a $100 order is priced over $1,000,
         // (300 x 20 + 700 x 10) / 1,000 = 13 bps, and pays the first level's 20; a $400 one
@@ -1257,10 +1191,15 @@ mod tests {
         let run = |dropped: f64| {
             let mut states = history([6.01; 50]);
             states.extend([at(0, 100.2), at(200, 100.2 * (1.0 - dropped / 1e4)), at(1_000, 100.2 * (1.0 - 40e-4)), at(1_200, 100.0)]);
-            let r = simulate_taker(&states, &states, &sim(&rules(50)));
+            let r = simulate_taker(&states, &sim(&rules(50)));
             (r.trades, r.retried, ((20.0 - r.realized_bps) / 1.002).round())
         };
         assert_eq!((run(29.0), run(31.0)), ((1, 0, 29.0), (1, 1, 40.0)));
+        // Both past it: nothing traded, though both come back; the cooldown runs.
+        let mut states = history([6.01; 50]);
+        states.extend([at(0, 100.2), State { t: 50, a: bbo(100.5, 100.5), l: bbo(99.8, 99.9), age: [0, 0] }, at(1_000, 100.2), at(30_000, 100.2), at(61_000, 100.2), at(61_900, 100.2)]);
+        let r = simulate_taker(&states, &sim(&rules(50)));
+        assert_eq!((r.trades, r.unresolved, r.log[0].0), (1, 0, 61_000));
     }
 
     #[test]
@@ -1271,13 +1210,18 @@ mod tests {
         states.extend([State { t: 0, a, l: bbo(100.1, 100.2), age: [0, 0] }, State { t: 100_000, a, l: bbo(99.8, 99.9), age: [0, 0] }]);
         let run = |from: i64, open_basis_bps: f64| {
             let rules = rules(50);
-            let r = simulate_taker(&states, &states, &TakerSim { from, open_basis_bps: Some(open_basis_bps), close_basis_bps: Some(3.0), fee_a: 0.0, ..sim(&rules) });
+            let r = simulate_taker(&states, &TakerSim { from, open_basis_bps, basis_bps: BTreeMap::from([(0, 3.0)]), fee_a: 0.0, ..sim(&rules) });
             assert!((r.by_day.values().sum::<f64>() - r.pnl_usd).abs() < 1e-9);
             (r.trades, r.inventory_clips.abs() < 1e-9, (r.pnl_usd * 1e6).round() / 1e6)
         };
         // Both trades: 10 bps each on $100. From 50 s: the second's, and the inventory it came with
         // (long left, short right) was worth its basis then, 5 bps, owed back at the close.
         assert_eq!((run(0, 5.0), run(50_000, 5.0)), ((2, true, 0.2), (1, true, 0.15)));
+        // Bought at 10 bps on day 0, when the basis ends at 8, sold back on day 1: 2 bps, then 18.
+        states.last_mut().unwrap().t = 86_400_000;
+        let rules = rules(50);
+        let r = simulate_taker(&states, &TakerSim { basis_bps: BTreeMap::from([(0, 8.0), (1, -10.0)]), fee_a: 0.0, ..sim(&rules) });
+        assert_eq!(r.by_day.iter().map(|(d, usd)| (*d, (usd * 1e6).round() / 1e6)).collect::<Vec<_>>(), [(day(0), 0.02), (day(86_400_000), 0.18)]);
     }
 
     #[test]
@@ -1287,13 +1231,13 @@ mod tests {
         let at = |t: i64, edge_bps: f64| State { t, a: bbo(100.0, 100.0), l: bbo(100.0 + edge_bps / 100.0, 100.2), age: [0, 0] };
         // 14.8 waits (a sample), 15.2 trades (another), then the 60 s cooldown holds.
         states.extend([at(1_000, 14.8), at(2_000, 15.2), at(3_000, 16.0)]);
-        let r = simulate_taker(&states, &states, &sim(&rules(11)));
+        let r = simulate_taker(&states, &sim(&rules(11)));
         assert_eq!((r.samples, r.trades, r.warmup), (12, 1, false));
         assert!((r.expected_bps - 15.2).abs() < 1e-9);
         // Past the window it has forgotten; too few never open it.
         let short = crate::config::Taker { gate_window_hours: 0.01, ..rules(11) };
-        assert_eq!(simulate_taker(&states, &states, &sim(&short)).trades, 0);
-        let never = simulate_taker(&states, &states, &sim(&rules(50)));
+        assert_eq!(simulate_taker(&states, &sim(&short)).trades, 0);
+        let never = simulate_taker(&states, &sim(&rules(50)));
         assert_eq!((never.trades, never.warmup), (0, true));
         // The rolling percentile is a sort's.
         let (mut gate, mut all, mut x) = (Gate::default(), Vec::new(), 7u64);
@@ -1320,7 +1264,7 @@ mod tests {
         let run = |after: &[State], confirm_ms: i64, marks: &[(i64, Leg, i32)]| {
             let rules = crate::config::Taker { confirm_ms, ..rules(50) };
             let states = [history([6.01; 50]), after.to_vec()].concat();
-            let r = simulate_taker(&states, &states, &TakerSim { marks, ..sim(&rules) });
+            let r = simulate_taker(&states, &TakerSim { marks, ..sim(&rules) });
             (r.trades, r.by_direction[0].3)
         };
         // At once without the hold; at 700 ms with 460 ms of it (450 - -10), not with 461.
@@ -1335,7 +1279,7 @@ mod tests {
         // The jump guard: Lighter's bid came up 12 bps in the 1.5 s before; 1.5 s later it has not.
         let jump = |max_prior_move_bps: f64, after: &[State]| {
             let states = [history([6.01; 50]), vec![at(-100, none, 0)], after.to_vec()].concat();
-            simulate_taker(&states, &states, &sim(&crate::config::Taker { max_prior_move_bps, ..rules(50) })).log.first().map(|t| t.0)
+            simulate_taker(&states, &sim(&crate::config::Taker { max_prior_move_bps, ..rules(50) })).log.first().map(|t| t.0)
         };
         let later = [held[0], at(1_300, gap, 250), at(1_500, gap, 250)];
         assert_eq!((jump(13.0, &later), jump(11.0, &later)), (Some(0), Some(1_500)));
@@ -1373,8 +1317,8 @@ mod tests {
         // Our bid: 100.00 - 10 bps x 100.01 = 99.89999. A sale at 99.90 is not through it.
         let at = |t: i64, price: f64| Trade { t, venue: Leg::Left, price, size: 5.0, buy: false, age: 0 };
         let buy = |t: i64, price: f64| Trade { buy: true, ..at(t, price) };
-        assert_eq!(simulate_xemm(&states, &states, &[at(1_000, 99.90)], &sim).fills, 0);
-        let r = simulate_xemm(&states, &states, &[at(1_000, 99.85), at(2_000, 99.8)], &sim);
+        assert_eq!(simulate_xemm(&states, &[at(1_000, 99.90)], &sim).fills, 0);
+        let r = simulate_xemm(&states, &[at(1_000, 99.85), at(2_000, 99.8)], &sim);
         // One fill (the second trade is inside the 3 s cooldown), hedged at 99.99.
         let price = 100.0 - 10e-4 * 100.01;
         let qty = 100.0 / 100.01;
@@ -1382,33 +1326,33 @@ mod tests {
         assert!((r.pnl_usd - qty * (99.99 - price)).abs() < 1e-9);
         // The prints of one ms through our bid fill together (99.95 is not through it).
         let sized = |size: f64, price: f64| Trade { size, ..at(1_000, price) };
-        let swept = simulate_xemm(&states, &states, &[sized(0.4, 99.85), sized(5.0, 99.95), sized(0.4, 99.8)], &sim);
+        let swept = simulate_xemm(&states, &[sized(0.4, 99.85), sized(5.0, 99.95), sized(0.4, 99.8)], &sim);
         assert_eq!(swept.fills, 1);
         assert!((swept.pnl_usd - 0.8 * (99.99 - price)).abs() < 1e-9);
         // A $5 fill is under the $10 hedge minimum: the bot holds it, then flattens it on Aster (bid
         // 99.80, 4 bps taker), frozen for the 6 s wait and the 3 s cooldown after it.
-        let small = simulate_xemm(&states, &states, &[sized(0.05, 99.85)], &sim);
+        let small = simulate_xemm(&states, &[sized(0.05, 99.85)], &sim);
         assert_eq!(small.inventory_clips, 0.0);
         assert!((small.pnl_usd - 0.05 * (99.8 - price - 99.8 * 4e-4)).abs() < 1e-9);
-        let paused = |t| simulate_xemm(&states, &states, &[sized(0.05, 99.85), at(t, 99.7)], &sim).fills;
+        let paused = |t| simulate_xemm(&states, &[sized(0.05, 99.85), at(t, 99.7)], &sim).fills;
         assert_eq!((paused(9_900), paused(10_000)), (1, 2));
         // A print arriving 300 ms after the book change it made (Aster's) is moved back: the hedge
         // sells at 1,100 ms, before the Lighter bid fell.
-        let late = simulate_xemm(&states, &states, &[at(1_000, 99.85)], &XemmSim { print_delay: 300, ..sim });
+        let late = simulate_xemm(&states, &[at(1_000, 99.85)], &XemmSim { print_delay: 300, ..sim });
         assert!((late.pnl_usd - qty * (100.0 - price)).abs() < 1e-9);
         // Left open, that inventory (bought on Aster, sold on Lighter) closes at the given basis:
         // Lighter 10 bps over Aster's last mid, 99.91.
-        let open = simulate_xemm(&states, &states, &[at(1_000, 99.85)], &XemmSim { close_basis_bps: Some(10.0), ..sim });
+        let open = simulate_xemm(&states, &[at(1_000, 99.85)], &XemmSim { close_basis_bps: Some(10.0), ..sim });
         assert!((open.pnl_usd - qty * (99.99 - price - 99.91 * 10e-4)).abs() < 1e-9);
         assert!((open.by_day.values().sum::<f64>() - open.pnl_usd).abs() < 1e-9);
         // The same sale on Lighter, with Lighter as the maker, leaves the opposite inventory.
         let lighter = XemmSim { maker: Leg::Right, ..sim };
-        let mirror = simulate_xemm(&states, &states, &[Trade { venue: Leg::Right, ..at(1_000, 99.85) }], &lighter);
+        let mirror = simulate_xemm(&states, &[Trade { venue: Leg::Right, ..at(1_000, 99.85) }], &lighter);
         assert!(open.inventory_clips > 0.0 && (mirror.inventory_clips + open.inventory_clips).abs() < 1e-12);
         // Holding it, both sides quote, not in the cooldown: a purchase at 2 s does not fill; a sale
         // at 4.5 s through our bid (Aster's 99.80, priced at 4.25 s) buys a clip more.
         let qty2 = 100.0 / 99.955;
-        let r = simulate_xemm(&states, &states, &[at(1_000, 99.85), buy(2_000, 100.2), at(4_500, 99.5)], &sim);
+        let r = simulate_xemm(&states, &[at(1_000, 99.85), buy(2_000, 100.2), at(4_500, 99.5)], &sim);
         assert_eq!(r.fills, 2);
         assert!((r.pnl_usd - qty * (99.99 - price) - qty2 * (99.99 - 99.8)).abs() < 1e-9);
         assert!((r.inventory_clips - (qty + qty2) * 99.91 / 100.0).abs() < 1e-9);
@@ -1417,13 +1361,13 @@ mod tests {
         // (100.01 + 10 bps x 99.955) sells a full clip, leaving a sliver short.
         let ask = 100.01 + 10e-4 * 99.955;
         let prints = [at(1_000, 99.85), buy(2_000, 100.2), at(4_500, 99.5), buy(5_000, 100.2)];
-        let capped = simulate_xemm(&states, &states, &prints, &XemmSim { max_position_usd: 100.0, ..sim });
+        let capped = simulate_xemm(&states, &prints, &XemmSim { max_position_usd: 100.0, ..sim });
         assert_eq!(capped.fills, 2);
         assert!((capped.pnl_usd - qty * (99.99 - price) - qty2 * (ask - 100.01)).abs() < 1e-9);
         assert!((capped.inventory_clips - (qty - qty2) * 99.91 / 100.0).abs() < 1e-9);
         // A $5 sale at 4.5 s grows the inventory under the hedge minimum: held, then flattened on
         // Aster (bid 99.80, 4 bps taker); the inventory stays one clip.
-        let grown = simulate_xemm(&states, &states, &[at(1_000, 99.85), Trade { size: 0.05, ..at(4_500, 99.5) }], &sim);
+        let grown = simulate_xemm(&states, &[at(1_000, 99.85), Trade { size: 0.05, ..at(4_500, 99.5) }], &sim);
         assert_eq!(grown.fills, 2);
         assert!((grown.pnl_usd - qty * (99.99 - price) + 0.05 * 99.8 * 4e-4).abs() < 1e-9);
         assert!((grown.inventory_clips - qty * 99.91 / 100.0).abs() < 1e-9);
@@ -1431,7 +1375,7 @@ mod tests {
         // within a 5 bps one it fills, unless that bid is thinner than the bot's depth.
         let gate = |min_bps: f64, bid_size: f64| {
             let thin = [State { a: Bbo { bid_size, ..states[0].a }, ..states[0] }, states[1]];
-            simulate_xemm(&thin, &thin, &[at(1_000, 99.85)], &XemmSim { distance: Some((min_bps, 50.0)), ..sim }).fills
+            simulate_xemm(&thin, &[at(1_000, 99.85)], &XemmSim { distance: Some((min_bps, 50.0)), ..sim }).fills
         };
         assert_eq!((gate(18.0, 100.0), gate(5.0, 100.0), gate(5.0, 1.0)), (0, 1, 0));
     }
@@ -1439,8 +1383,7 @@ mod tests {
     /// The collector keeps every moment the report trades on: scoring what it wrote gives the same
     /// trades as scoring every state and trade it saw, with the shipped settings and with stricter
     /// ones (the pricier Lighter tier, slower orders, another percentile, a hold, larger orders),
-    /// across a restart; at arrival here, and on the venues' clocks with the Tokyo delays, though the
-    /// feeds here jitter and one stalls.
+    /// across a restart, though the feeds jitter and one stalls; through the data file's packing.
     #[test]
     fn the_recording_holds_every_moment_the_report_trades_on() {
         use Venue::{Aster, Lighter, Hyperliquid};
@@ -1517,7 +1460,11 @@ mod tests {
         full.states.push(state(&collector, t, Bbo::default(), Bbo::default()));
 
         let mut data = Data::default();
+        let (mut packer, mut packed) = (crate::store::Packer::default(), Vec::new());
         for line in lines.borrow().iter() {
+            packer.push(&mut packed, line);
+        }
+        for line in String::from_utf8(packed).unwrap().lines() {
             data.add("test", line).unwrap();
         }
         let data = data.sorted();
@@ -1533,59 +1480,20 @@ mod tests {
             (cfg.lighter_tier, cfg.taker.gate_percentile, cfg.taker.confirm_ms) = (tier.into(), percentile, confirm_ms);
             (cfg.clip_usd, cfg.taker.max_position_usd, cfg.xemm.enabled) = (clip, 4.5 * clip, clip == 20.0);
             rec.check(&cfg, cfg.lighter().unwrap(), latency, &data.pairs).unwrap();
-            let score = |series: &Series, timing| score(&cfg, latency, &pair, series, i64::MIN, timing, !cfg.xemm.enabled).unwrap();
+            let score = |series: &Series| score(&cfg, latency, &pair, series, i64::MIN, !cfg.xemm.enabled).unwrap();
             let taker = |s: &Score| (s.taker_gated.trades, s.taker_gated.unresolved, s.taker_gated.by_day.clone());
             let xemm = |s: &Score| [&s.xemm_fixed, &s.xemm_reverse_fixed, &s.xemm_best, &s.xemm_reverse_best].map(|x| (x.fills, x.unresolved, x.required_bps, x.by_day.clone()));
-            // On venue time a quote reaches back its age plus the print's delay here (up to 0.3 s),
-            // past the pre-roll at x2: those fills are unresolved, not mispriced.
-            let tokyo = (latency <= 1.0 && confirm_ms == 0).then(|| Timing::Delays(&cfg.scenario["tokyo"]));
-            for timing in [Some(Timing::Arrival), tokyo].into_iter().flatten() {
-                let (r, f) = (score(recorded, timing), score(&full, timing));
-                let arrival = matches!(timing, Timing::Arrival);
-                let case = format!("{venues:?} {tier} x{latency} P{percentile} ${clip} {confirm_ms} ms, {}", if arrival { "arrival" } else { "tokyo" });
-                assert_eq!(taker(&r), taker(&f), "taker, {case}");
-                assert_eq!(xemm(&r), xemm(&f), "xemm, {case}");
-                assert!(r.uncovered_days == f.uncovered_days && (r.uncovered_days > 0.0) != arrival, "{case}");
-                assert!((r.days + r.uncovered_days - sum(&recorded.summaries, "up") / 86_400.0).abs() < 1e-12, "the rates' days leave out the uncovered time, {case}");
-                assert!(r.taker_gated.trades > 0 && (!cfg.xemm.enabled || r.xemm_best.fills > 0 && r.xemm_reverse_best.fills > 0), "the market must trade, {case}");
-            }
+            let (r, f) = (score(recorded), score(&full));
+            let case = format!("{venues:?} {tier} x{latency} P{percentile} ${clip} {confirm_ms} ms");
+            assert_eq!(taker(&r), taker(&f), "taker, {case}");
+            assert_eq!(xemm(&r), xemm(&f), "xemm, {case}");
+            assert!(r.taker_gated.trades > 0 && (!cfg.xemm.enabled || r.xemm_best.fills > 0 && r.xemm_reverse_best.fills > 0), "the market must trade, {case}");
         }
         // A lower required edge, or orders too slow, would trade on moments not recorded: refused.
         let mut lower = cfg.clone();
         lower.taker.margin_bps = 1.0;
         assert!(rec.check(&lower, lower.lighter().unwrap(), 1.0, &data.pairs).is_err());
         assert!(rec.check(&cfg, cfg.lighter().unwrap(), 9.0, &data.pairs).is_err());
-    }
-
-    #[test]
-    fn on_the_venues_clocks_a_lighter_change_can_lead_one_that_arrived_before_it() {
-        let mut data = Data::default();
-        // Aster 99.99/100 (stamp 990), Lighter 100.00/100.01 (700); Aster moves to 100.05/100.06
-        // (1,090); then Lighter's 100.07/100.08, stamped 1,000, arrives last: here it never met
-        // Aster's 100 ask, on the venues it did. Lighter changes unrecorded at 1,200.
-        let depth = "\t0,0,0:400;0,0,0:400\t0,0,0:400;0,0,0:400";
-        for line in ["B\t1000\tX\t99.99\t100\t100\t100.01\t15\t10\t300", "B\t1100\tX\t100.05\t100.06\t100\t100.01\t15\t10\t400",
-            "B\t1300\tX\t100.05\t100.06\t100.07\t100.08\t15\t210\t300"] {
-            data.add("test", &format!("{line}{depth}")).unwrap();
-        }
-        data.add("test", "R\t1500\tX\t1\t300").unwrap();
-        let s = &data.sorted().series["X"];
-        let best = |st: &State| [true, false].iter().filter_map(|&way| edge(&st.a, &st.l, way, 130.0)).max_by(f64::total_cmp);
-        let edges = |states: &[State]| states.iter().filter_map(best).map(f64::round).collect::<Vec<_>>();
-        assert_eq!(edges(&s.states), [0.0, 4.0, 1.0]);
-        // With Aster seen 10 ms after its stamps and Lighter at once, the 7 bps edge shows at
-        // 1,000 ms (a leg's unchanged copies add states that change nothing).
-        let (view, venue, _, _) = timeline(s, [10, 0]);
-        assert_eq!(view.iter().map(|st| st.t).collect::<Vec<_>>(), [700, 700, 1000, 1000, 1100, 1100, 1200]);
-        assert_eq!(edges(&view), [0.0, 7.0, 1.0, 1.0]);
-        // From 1,200 ms Lighter is unrecorded, on the venues and in the view.
-        assert!(state_at(&venue, 1_250).unwrap().l.bid.is_nan() && state_at(&view, 1_250).unwrap().l.bid.is_nan());
-        assert_eq!(state_at(&venue, 1_050).unwrap().a.ask, 100.0);
-        // A stall at 0-50 ms leaves the view out until 1,550 ms; then the books in force are back.
-        let stalled = Series { states: s.states.clone(), marks: s.marks.clone(), summaries: vec![serde_json::json!({"stalls": [[0, 50]]})], ..Default::default() };
-        let (view, _, _, uncovered) = timeline(&stalled, [10, 0]);
-        assert!(uncovered == 3_050 && !state_at(&view, -1_400).unwrap().a.known() && !state_at(&view, 1_540).unwrap().a.known());
-        assert_eq!(state_at(&view, 1_560).unwrap().a.ask, 100.06);
     }
 
     #[test]
@@ -1651,7 +1559,7 @@ mod tests {
         }
         let cfg = cfg();
         let report = |pair_groups| {
-            let (scores, stability, delays) = rank(&cfg, cfg.lighter().unwrap(), &args(&dir, pair_groups), Timing::Arrival).unwrap();
+            let (scores, stability, delays) = rank(&cfg, cfg.lighter().unwrap(), &args(&dir, pair_groups)).unwrap();
             (serde_json::to_value(&scores).unwrap(), scores.iter().map(|s| s.best_by_day.clone()).collect::<Vec<_>>(), stability, delays)
         };
         let groups: std::collections::BTreeSet<u64> = pairs.iter().map(|p| group_of(&p.name, 3)).collect();
@@ -1663,7 +1571,7 @@ mod tests {
         assert_eq!(report(3), one);
         // --pairs and --taker-only: that pair's same taker, with its trades.
         let only = Args { pairs: "A-L:V".into(), taker_only: true, ..args(&dir, 1) };
-        let (v, ..) = rank(&cfg, cfg.lighter().unwrap(), &only, Timing::Arrival).unwrap();
+        let (v, ..) = rank(&cfg, cfg.lighter().unwrap(), &only).unwrap();
         assert_eq!(v.iter().map(|s| (s.pair.as_str(), s.best)).collect::<Vec<_>>(), [("A-L:V", "taker")]);
         let mut taker = v[0].taker_gated.clone();
         assert!(taker.trades > 0 && taker.log.len() == taker.trades);

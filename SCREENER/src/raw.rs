@@ -42,7 +42,7 @@ pub fn backfill(cfg: &Config, args: &Args) -> Result<()> {
     for (i, file) in args.files.iter().enumerate() {
         let name = file.file_name().unwrap_or_default().to_string_lossy().chars().take(18).collect::<String>();
         let path = args.out.join(format!("{name}.screen.zst"));
-        let mut buffer = Vec::new();
+        let (mut buffer, mut packer) = (Vec::new(), store::Packer::default());
         header(cfg, &rec, &pairs)?.iter().for_each(|line| store::push(&mut buffer, line));
         let mut now = 0;
         store::each(file, |line| {
@@ -50,7 +50,7 @@ pub fn backfill(cfg: &Config, args: &Args) -> Result<()> {
             let (Some(us), Some(kind @ ("L" | "H" | "L-" | "H-")), Some(text)) = (f.next(), f.next(), f.next()) else { return Ok(()) };
             now = us.parse::<i64>()? / 1_000;
             let collector = collector.get_or_insert_with(|| Collector::new(&rec, &pairs, now));
-            let mut out = |line: String| store::push(&mut buffer, &line);
+            let mut out = |line: String| packer.push(&mut buffer, &line);
             for event in hl.expire(now) { deliver(collector, now, event, &destinations, &mut out); }
             let events = match kind {
                 "L" => lighter.events(text, &lighter_index),
@@ -71,7 +71,7 @@ pub fn backfill(cfg: &Config, args: &Args) -> Result<()> {
             if buffer.len() >= store::MAX_BUFFER { store::flush(&path, &mut buffer)?; }
             Ok(())
         })?;
-        if let Some(c) = collector.as_mut().filter(|_| i == last) { c.finish(now, &mut |line| store::push(&mut buffer, &line)); }
+        if let Some(c) = collector.as_mut().filter(|_| i == last) { c.finish(now, &mut |line| packer.push(&mut buffer, &line)); }
         store::flush(&path, &mut buffer)?;
         tracing::info!("{} -> {}; connections ended or frames lost so far: {errors:?}", file.display(), path.display());
     }

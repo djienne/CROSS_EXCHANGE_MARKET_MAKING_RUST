@@ -5,13 +5,12 @@
 //! possible, so that one recording answers any order size, latency, gate, hold or cap:
 //!
 //! - **Taker.** Every state whose edge reaches the pair's `required` (both taker fees plus the
-//!   margin) for the smallest order priced ($20), with the 1.5 s before it (the bot's look back for
-//!   a jump). The report draws the bot's gate samples, hold and orders from these states.
+//!   margin) for the smallest order priced ($20) on books the bot would not call stale, with the
+//!   1.5 s before it (the bot's look back for a jump). The report draws the bot's gate samples, hold
+//!   and orders from these states.
 //! - **XEMM.** A trade is recorded, with the states of the second before it (what a resting quote
 //!   was priced from), when it could have filled a quote priced from one of them (`could_fill`).
 //! - After either, every state for four seconds: where latency-delayed orders fill.
-//! - Both select over every mix of the two legs' states within that second, so the record also
-//!   holds the moments other feed delays (the report's scenarios) would trade on.
 //!
 //! Lines, tab-separated, times in ms since the epoch at arrival on this host (never decreasing),
 //! Right-leg prices and sizes in left-leg units (divided and multiplied by the pair's scale). An
@@ -28,6 +27,7 @@
 //! | `S` | JSON: one pair's 5-minute summary (`Summary::line`) |
 //!
 //! `B` lines come in time order, except a pre-roll written after later states: sort them by time.
+//! The file holds each one as what changed since the line before (`store::Packer`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -47,16 +47,13 @@ use crate::universe::{self, Market, Pair, Venue};
 
 /// What a moment records before it: the bot's window for a jump (`max_prior_move_bps`).
 pub const PREROLL_MS: i64 = 1_500;
-/// A book change arriving this much after its venue stamp is a stall: the moments that other feed
-/// delays could pair it into may not be recorded (`Summary::stalls`).
-pub const STALL_MS: i64 = 700;
 /// What it records after: the longest order latency replayed, plus the feed delay of the books then.
 pub const TAIL_MS: i64 = 4_000;
 pub const WINDOW_MS: i64 = 300_000;
 const DAY_MS: i64 = 86_400_000;
 const QUEUE: usize = 50_000;
 /// A venue's book at a time arrives here up to this much later (Hyperliquid's p99 in Tokyo is 314 ms).
-const FEED_MS: i64 = 350;
+pub const FEED_MS: i64 = 350;
 
 pub fn wall_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -119,6 +116,9 @@ pub fn could_fill<'a>(venue: Leg, buy: bool, price: f64, books: impl Iterator<It
 pub struct Recording {
     /// `TAIL_MS` then.
     pub tail_ms: i64,
+    /// The oldest book, by its venue's stamp, a taker moment starts on.
+    #[serde(default = "any_age")]
+    pub max_book_age_ms: i64,
     /// The depth `depth_flags` tell of: an XEMM hedge needs it at the touch (10 x the clip).
     pub depth_usd: f64,
     /// The lowest XEMM required edge scored; None: no prints.
@@ -127,12 +127,18 @@ pub struct Recording {
     pub floors: BTreeMap<String, f64>,
 }
 
+/// Files of 2026-12-27 12:35Z to the afternoon: whatever the books' age.
+fn any_age() -> i64 {
+    i64::MAX
+}
+
 impl Recording {
     pub fn new(cfg: &Report, pairs: &[Pair]) -> Recording {
         let (standard, premium) = (&cfg.lighter.standard, &cfg.lighter.premium);
         let cheaper = if standard.taker_bps <= premium.taker_bps { standard } else { premium };
         Recording {
             tail_ms: TAIL_MS,
+            max_book_age_ms: cfg.taker.max_book_age_ms,
             depth_usd: cfg.depth_usd(),
             xemm_min_bps: cfg.xemm.enabled.then(|| cfg.xemm_min_bps()),
             floors: pairs.iter().map(|p| (p.name.clone(), cfg.taker_required_bps(p, cheaper))).collect(),
@@ -146,13 +152,14 @@ impl Recording {
             ensure!(self.xemm_min_bps.is_some_and(|min| cfg.xemm_min_bps() >= min), "recorded for XEMM edges from {:?} bps (none: no prints), not {}", self.xemm_min_bps, cfg.xemm_min_bps());
             ensure!(cfg.depth_usd() == self.depth_usd, "recorded for an XEMM hedge depth of ${}, not ${}", self.depth_usd, cfg.depth_usd());
         }
+        ensure!(cfg.taker.max_book_age_ms <= self.max_book_age_ms, "recorded on books up to {} ms old, not {}", self.max_book_age_ms, cfg.taker.max_book_age_ms);
         for (name, &floor) in &self.floors {
             let Some(pair) = pairs.get(name) else { continue };
             let required = cfg.taker_required_bps(pair, lighter);
             ensure!(required >= floor, "{name}: recorded for a taker required edge from {floor} bps, not {required}");
             let (a, l) = (cfg.costs(&pair.left, lighter), cfg.costs(&pair.right, lighter));
             let after = (a.taker_ms.max(l.taker_ms) + cfg.taker.retry_ms).max(a.notice_ms + l.taker_ms).max(l.notice_ms + a.taker_ms) * latency;
-            let before = (a.quote_age_ms * latency + a.print_delay_ms).max(l.quote_age_ms * latency + l.print_delay_ms);
+            let before = if cfg.xemm.enabled { (a.quote_age_ms * latency + a.print_delay_ms).max(l.quote_age_ms * latency + l.print_delay_ms) } else { 0.0 };
             ensure!(after <= (self.tail_ms - FEED_MS) as f64 && before <= PREROLL_MS as f64,
                 "{name}: these latencies (x{latency}) need {after:.0} ms after a decision and {before:.0} before it; {} and {PREROLL_MS} are recorded", self.tail_ms - FEED_MS);
         }
@@ -174,19 +181,10 @@ struct Summary {
     down: f64,
     spread_a: f64,
     spread_l: f64,
-    top_a: f64,
-    top_l: f64,
     basis: f64,
-    basis_min: f64,
-    basis_max: f64,
     thin: f64,
-    a_trades: u64,
     a_usd: f64,
-    l_trades: u64,
     l_usd: f64,
-    rows: u64,
-    /// From stamp to arrival, the book changes that arrived over `STALL_MS` late, merged.
-    stalls: Vec<(i64, i64)>,
 }
 
 impl Summary {
@@ -195,11 +193,7 @@ impl Summary {
         let json = json!({
             "t": start_ms, "p": pair, "up": round(self.up), "down": round(self.down),
             "spread_a": avg(self.spread_a), "spread_l": avg(self.spread_l),
-            "top_a": avg(self.top_a), "top_l": avg(self.top_l),
-            "basis": avg(self.basis), "basis_min": (self.up > 0.0).then(|| round(self.basis_min)),
-            "basis_max": (self.up > 0.0).then(|| round(self.basis_max)), "thin": avg(self.thin),
-            "a_trades": self.a_trades, "a_usd": round(self.a_usd), "l_trades": self.l_trades, "l_usd": round(self.l_usd),
-            "rows": self.rows, "stalls": self.stalls,
+            "basis": avg(self.basis), "thin": avg(self.thin), "a_usd": round(self.a_usd), "l_usd": round(self.l_usd),
         });
         format!("S\t{json}")
     }
@@ -277,12 +271,6 @@ impl Collector {
                     Leg::Right => std::mem::replace(&mut p.l, bbo),
                 };
                 let k = venue as usize;
-                if stamp > 0 && t - stamp > STALL_MS {
-                    match p.summary.stalls.last_mut() {
-                        Some(last) if stamp <= last.1 => *last = (last.0.min(stamp), t),
-                        _ => p.summary.stalls.push((stamp, t)),
-                    }
-                }
                 // A book becoming unknown follows the known one, never ties with it (an `R` mark
                 // and a `B` line of one stamp and time are one state, the `B` written later).
                 let floor = p.stamp[k] + (old.known() && !bbo.known()) as i64;
@@ -293,12 +281,7 @@ impl Collector {
             Event::Trade { pair, venue, price, size, buy, stamp } => {
                 let (min_bps, depth_usd) = (self.rec.xemm_min_bps, self.rec.depth_usd);
                 let p = &mut self.pairs[pair];
-                let (trades, usd) = match venue {
-                    Leg::Left => (&mut p.summary.a_trades, &mut p.summary.a_usd),
-                    Leg::Right => (&mut p.summary.l_trades, &mut p.summary.l_usd),
-                };
-                *trades += 1;
-                *usd += price * size;
+                *(if venue == Leg::Left { &mut p.summary.a_usd } else { &mut p.summary.l_usd }) += price * size;
                 if min_bps.is_some_and(|min| could_fill(venue, buy, price, p.ring.iter().map(|(_, a, l, ..)| (a, l)), min, depth_usd)) {
                     let age = if stamp > 0 { t - stamp } else { p.age[venue as usize] };
                     self.write_since(pair, t - PREROLL_MS, out);
@@ -367,42 +350,27 @@ impl Collector {
             s.down += dt;
             return;
         }
-        let basis = (l.mid() - a.mid()) / a.mid() * 1e4;
-        if s.up == 0.0 {
-            (s.basis_min, s.basis_max) = (basis, basis);
-        }
         s.up += dt;
         s.spread_a += dt * (a.ask - a.bid) / a.mid() * 1e4;
         s.spread_l += dt * (l.ask - l.bid) / l.mid() * 1e4;
-        s.top_a += dt * a.top_usd();
-        s.top_l += dt * l.top_usd();
-        s.basis += dt * basis;
-        s.basis_min = s.basis_min.min(basis);
-        s.basis_max = s.basis_max.max(basis);
+        s.basis += dt * (l.mid() - a.mid()) / a.mid() * 1e4;
         if [a, l].iter().any(|b| b.held(false).min(b.held(true)) < depth_usd) {
             s.thin += dt;
         }
     }
 
     /// The pair's `venue` leg changed at `t`: keep the state for the pre-roll, and record it if it
-    /// falls in a tail, or if the leg, with any of the other leg's states in the pre-roll (other feed
-    /// delays could pair them), reaches the floor: then with the pre-roll. Unrecorded, it marks the leg unknown from its stamp (`R`) if the leg
-    /// was recorded since its last mark.
+    /// falls in a tail, or if its edge reaches the floor on two fresh books: then with the pre-roll.
+    /// Unrecorded, it marks the leg unknown from its stamp (`R`) if the leg was recorded since its last
+    /// mark.
     fn changed(&mut self, pair: usize, venue: Leg, t: i64, out: &mut impl FnMut(String)) {
         let p = &mut self.pairs[pair];
         p.ring.push_back((t, p.a, p.l, p.stamp, false));
         while p.ring.len() >= 2 && p.ring[1].0 <= t - PREROLL_MS {
             p.ring.pop_front();
         }
-        // A leg's value and stamp in a ring state.
-        let leg = |s: &(i64, Bbo, Bbo, [i64; 2], bool), k: usize| (if k == 0 { s.1 } else { s.2 }, s.3[k]);
-        let (k, o) = (venue as usize, 1 - venue as usize);
-        let now = leg(p.ring.back().expect("pushed"), k).0;
-        let hot = p.ring.iter().any(|s| {
-            let other = leg(s, o).0;
-            let (a, l) = if k == 0 { (&now, &other) } else { (&other, &now) };
-            [true, false].iter().any(|&buy_left| edge(a, l, buy_left, LADDER_USD[0]).is_some_and(|e| e >= p.floor))
-        });
+        let hot = p.stamp.iter().all(|&at| t.saturating_sub(self.rec.max_book_age_ms) <= at)
+            && [true, false].iter().any(|&buy_left| edge(&p.a, &p.l, buy_left, LADDER_USD[0]).is_some_and(|e| e >= p.floor));
         if hot {
             self.write_since(pair, t - PREROLL_MS, out);
             self.pairs[pair].hot_until = t + TAIL_MS;
@@ -426,7 +394,6 @@ impl Collector {
         for s in p.ring.range_mut(start..).filter(|s| !s.4) {
             out(state_line(s, &p.name, depth_usd));
             s.4 = true;
-            p.summary.rows += 1;
         }
         // The state in force is recorded: both legs' next unrecorded changes are marked.
         p.armed = [true; 2];
@@ -641,7 +608,7 @@ pub async fn run(cfg: Config, dir: PathBuf, stop: CancellationToken) -> Result<(
 
 /// A data file's first lines.
 pub fn header(cfg: &Config, rec: &Recording, pairs: &[Pair]) -> Result<Vec<String>> {
-    let params = json!({ "version": crate::report::VERSION, "stamps": "engine", "collect": &cfg.collect, "recording": rec, "preroll_ms": PREROLL_MS, "stall_ms": STALL_MS, "tail_ms": TAIL_MS, "window_ms": WINDOW_MS, "ladder_usd": LADDER_USD,
+    let params = json!({ "version": crate::report::VERSION, "stamps": "engine", "collect": &cfg.collect, "recording": rec, "preroll_ms": PREROLL_MS, "tail_ms": TAIL_MS, "window_ms": WINDOW_MS, "ladder_usd": LADDER_USD,
         "hyperliquid_source": if std::env::var_os("HL_PUBLIC_WS").is_some() { "central_hub" } else { "direct" }, "receipt_clock": "consumer arrival after local relay" });
     Ok(vec![format!("P\t{params}"), format!("U\t{}", serde_json::to_string(pairs)?)])
 }
@@ -802,7 +769,7 @@ mod tests {
     /// Depth $130, taker states from 6 bps (a crypto pair: Aster 4 + Lighter Standard 0 + 2), XEMM
     /// from 5 bps.
     fn rec() -> Recording {
-        Recording { tail_ms: TAIL_MS, depth_usd: 130.0, xemm_min_bps: Some(5.0), floors: BTreeMap::from([("X".into(), 6.0)]) }
+        Recording { tail_ms: TAIL_MS, max_book_age_ms: 2_000, depth_usd: 130.0, xemm_min_bps: Some(5.0), floors: BTreeMap::from([("X".into(), 6.0)]) }
     }
 
     fn bbo(bid: f64, ask: f64) -> Bbo {
@@ -907,20 +874,17 @@ mod tests {
     }
 
     #[test]
-    fn lines_carry_venue_ages_and_an_edge_across_arrival_order_triggers() {
+    fn lines_carry_venue_ages() {
         let mut c = Collector::new(&rec(), &[pair("X")], 0);
         let mut lines = Vec::new();
         let mut out = |l: String| lines.push(l);
         let at = |venue, bid, ask, stamp| Event::Book { pair: 0, venue, bbo: bbo(bid, ask), stamp };
-        // Aster arrives 10 ms after its stamps, Lighter 10 then 300 ms, then once 900 ms (a stall).
+        // Aster arrives 10 ms after its stamps, Lighter 10 then 300 ms, then once 900 ms.
         c.on_event(1_000, at(Leg::Left, 99.99, 100.0, 990), &mut out);
         c.on_event(1_000, at(Leg::Right, 100.0, 100.01, 990), &mut out);
         c.on_event(1_100, at(Leg::Left, 100.05, 100.06, 1_090), &mut out); // 4 bps
-        // Lighter's 100.07 bid, stamped before Aster's last change, never met Aster's 100.00 ask
-        // here (1 bps) but did on the venues (7 bps): it triggers, with its pre-roll, which adds the
-        // start's unknown state.
         c.on_event(1_300, at(Leg::Right, 100.07, 100.08, 1_000), &mut out);
-        // A print with its own stamp.
+        // A print with its own stamp triggers, with its pre-roll, which adds the start's unknown state.
         c.on_event(1_400, Event::Trade { pair: 0, venue: Leg::Right, price: 100.09, size: 1.0, buy: true, stamp: 1_050 }, &mut out);
         // Cold: each leg's first change is marked at its stamp (as an age); the next is not.
         c.on_event(5_500, at(Leg::Left, 100.05, 100.07, 5_490), &mut out);
@@ -938,8 +902,20 @@ mod tests {
             "R\t5500\tX\t0\t10",
             "R\t5700\tX\t1\t300",
         ]);
-        let s: serde_json::Value = serde_json::from_str(lines[8].strip_prefix("S\t").unwrap()).unwrap();
-        assert_eq!(s["stalls"], json!([[5100, 6000]]));
+    }
+
+    #[test]
+    fn an_edge_on_a_stale_book_starts_no_moment() {
+        // Lighter 7 bps over Aster, whose book is stamped 2 s or 2.001 s before.
+        let rows = |age: i64| {
+            let mut c = Collector::new(&rec(), &[pair("X")], 0);
+            let mut rows = 0;
+            for (venue, bid, stamp) in [(Leg::Left, 99.99, 5_000 - age), (Leg::Right, 100.07, 5_000)] {
+                c.on_event(5_000, Event::Book { pair: 0, venue, bbo: bbo(bid, bid + 0.01), stamp }, &mut |l: String| rows += l.starts_with('B') as usize);
+            }
+            rows
+        };
+        assert_eq!((rows(2_000) > 0, rows(2_001)), (true, 0));
     }
 
     #[test]
@@ -963,7 +939,6 @@ mod tests {
         let s: serde_json::Value = serde_json::from_str(lines.last().unwrap().strip_prefix("S\t").unwrap()).unwrap();
         assert_eq!(s["up"], 300.0);
         assert_eq!(s["basis"], round(0.02 / 100.01 * 1e4 * 200.0 / 300.0));
-        assert_eq!(s["basis_min"], 0.0);
         // Top of book: $1,000 per side, above the $130 depth: never thin.
         assert_eq!(s["thin"], 0.0);
     }

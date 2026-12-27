@@ -106,7 +106,12 @@ impl Bbo {
         let side = |s: usize| {
             let rungs = LADDER_USD.iter().filter(|&&usd| usd <= self.held[s] as f64).count();
             let mut field = (0..rungs).map(|i| self.behind[s][i].to_string()).collect::<Vec<_>>().join(",");
-            if rungs < RUNGS {
+            if rungs == RUNGS {
+                // `set_depth` repeats the last price: "0" for a touch that holds it all.
+                while let Some(shorter) = field.rsplit_once(',').filter(|(head, last)| head.rsplit(',').next() == Some(*last)).map(|(head, _)| head.len()) {
+                    field.truncate(shorter);
+                }
+            } else {
                 field += &format!("{}{}:{}", if rungs > 0 { "," } else { "" }, self.behind[s][rungs], self.held[s]);
             }
             field
@@ -173,7 +178,7 @@ mod tests {
         read.set_depth(&b.depth_field()).unwrap();
         assert_eq!((read, b.depth_field().as_str()), (b, "0,0,0,0,0:90;0,0,0,0,0,0,17,35,72,120,168,225:1300"));
         let deep = Bbo::of([(99.9, 1e6)], [(100.0, 1e6)]);
-        assert_eq!((deep.depth_field().as_str(), deep.price(true, 10_000.0)), ("0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0;0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0", Some(100.0)));
+        assert_eq!((deep.depth_field().as_str(), deep.price(true, 10_000.0)), ("0;0", Some(100.0)));
         assert_eq!(Bbo::of([(100.0, 1.0)], []), Bbo::default());
         assert_eq!(Bbo::of([(f64::NAN, 1.0)], [(101.0, 1.0)]), Bbo::default());
     }

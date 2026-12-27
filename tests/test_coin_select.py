@@ -22,11 +22,12 @@ DAY, HOUR = coin_select.DAY, coin_select.HOUR
 class ScoreTests(unittest.TestCase):
     def test_cash_inventory_and_funding_land_on_their_day_and_the_best_day_is_left_out(self) -> None:
         start = 20_000 * DAY
-        # Buys 2 at $10 on day 0 (cash 0.5), sells 1 on day 2 (cash 0.1); closing the last one costs 0.2.
-        taker = {"log": [[start + HOUR + 1, 2.0, 10.0, 0.5], [start + 2 * DAY + 1, -1.0, 10.0, 0.1]], "pnl_usd": 0.4}
-        # Before the first trade: nothing held. Day 1: -30 bps on $20. Day 6: 50 bps on $10. After: outside.
-        rates = {start // HOUR: 99.0, (start + DAY) // HOUR: -30.0, (start + 6 * DAY) // HOUR: 50.0, (start + 7 * DAY) // HOUR: 99.0}
-        self.assertAlmostEqual(coin_select.score(taker, rates, start), (-0.06 + 0.1 - 0.2 + 0.05) / 6)
+        # Comes with 1 at $10, buys 1 on day 0 and sells 1 on day 2; the report's days: 0.5, 0.1 and -0.2.
+        pair = {"best_by_day": {"20000": 0.5, "20002": 0.1, "20006": -0.2}, "taker_gated": {"opening": [1.0, 10.0],
+                "log": [[start + HOUR + 1, 1.0, 10.0, 0.5, 9.0], [start + 2 * DAY + 1, -1.0, 10.0, 0.1, 9.0]]}}
+        # Day 0: 10 bps on $10. Day 1: -30 bps on $20. Day 6: 50 bps on $10. After: outside.
+        rates = {start // HOUR: 10.0, (start + DAY) // HOUR: -30.0, (start + 6 * DAY) // HOUR: 50.0, (start + 7 * DAY) // HOUR: 99.0}
+        self.assertAlmostEqual(coin_select.score(pair, rates, start), (-0.06 + 0.1 - 0.2 + 0.05) / 6)
 
     def test_an_alert_needs_the_same_leader_far_ahead_two_days_running(self) -> None:
         row = lambda day, top, paper=0.05, actual=-0.1: {"day": day, "live": "CASHCAT", "live_paper": paper, "live_actual": actual, "top": top}

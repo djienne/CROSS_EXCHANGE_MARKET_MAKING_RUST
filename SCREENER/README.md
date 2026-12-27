@@ -8,7 +8,7 @@ no orders, and runs apart from the bot, with its own crate, image, container and
 
 - **`collect`** (`xemm-screener` on the Tokyo VPS) follows the books of every pair and records only
   the moments that could matter: each state whose edge covers the fees plus the 2 bps margin (6.5 bps)
-  for a $20 order, the 1.5 s before it and the 4 s after it. A state holds both best prices and
+  for a $20 order on books under 2 s old, the 1.5 s before it and the 4 s after it. A state holds both best prices and
   sizes, the average price of 16 order sizes from $20 to $10,000 on each side of each book, and each
   book's age against its venue's clock. No raw order book is kept: a replay needs nothing else.
 - **`report`** replays the bot's own rules on those moments and ranks the pairs: order cut to the
@@ -32,14 +32,14 @@ Checked on 2026-12-27 on data already recorded (times matched within 2 s, same d
 | Check | Real or dry run | Screener |
 |---|---|---|
 | CASHCAT live, 2026-10-27 to 12-25: the bot's own edge samples through the screener's rules | 247 trades, 17.65 bps expected | 282 trades, 17.68 bps; 78% of the real trades found, daily count correlation 0.98 |
-| HYPE-LH dry run, 2026-11-30 to 12-26: the raw tapes through `backfill` and `report` | 710 trades, 12.41 bps expected, 0.03 realized, -$4.01 | 708 trades, 12.23 bps, 0.71 realized, -$3.50; 58% found within 2 s, 70% within 60 s; daily correlation 0.89 (trades), 0.90 ($) |
+| HYPE-LH dry run, 2026-11-30 to 12-14: the raw tapes through `backfill` and `report` | 553 trades, 12.37 bps expected, 0.06 realized, -$3.10 | 616 trades, 12.10 bps, 0.84 realized, -$2.94; 65% found within 2 s, 79% within 60 s; daily correlation 0.97 (trades), 0.94 ($) |
 
 - The first line tests the decisions only: no continuous CASHCAT book was recorded before
   2026-12-26. The live trades kept 11.7 of their 17.7 bps.
 - The second tests everything, from raw books to dollars, less the 10 h of 12-05 when the dry run
-  was halted (59 more screener trades). A gate at the 90th percentile picks peaks,
+  was halted (64 more screener trades). A gate at the 90th percentile picks peaks,
   so two feeds a few ms apart do not always pick the same one: the dry-run twin of CASHCAT finds 64%
-  of the live bot's trades. The 0.7 bps the screener keeps more come mostly from the Hyperliquid leg:
+  of the live bot's trades. The 0.8 bps the screener keeps more come mostly from the Hyperliquid leg:
   the dry run fills it as if 50 to 150 ms after the time it states. The median difference is 0.
 - On the 15 real CASHCAT trades whose books were recorded, the fill model is 1.6 bps a trade too kind
   on average, and each leg is exact at the median.
@@ -56,8 +56,10 @@ docker compose run --rm -v <tapes>:/tape:ro screener backfill --coin HYPE=24 --o
 ```
 
 `python screener_summary.py` runs the first one on the VPS's recording; with `--live`, it compares
-the screener's CASHCAT trades with the live bot's, as `vps.py pull` does daily (`data-tokyo/pull.log`). `backfill` puts the bot's raw
-tapes through the recorder, the check of the table's second line.
+the screener's CASHCAT trades with the live bot's, as `vps.py pull` does daily (`data-tokyo/pull.log`).
+`backfill` puts the bot's raw tapes through the recorder, the check of the table's second line. Give it
+every tape since one where the recorder started (not named `T000000Z`): one that opens mid-connection
+has no Lighter snapshot, and hours pass before its books are known.
 
 `report` is its own service (profile `report`, never started by `up`). It reads the files and scores
 the pairs on as many threads as its container has CPUs (4), and holds the scored days in memory.
@@ -92,9 +94,7 @@ under 8 GB (`--pair-groups` sets how many): the same report.
 - **Position cap.** The live bot's follows its free margin; the report's is constant
   (`max_position_usd`).
 - **Venue clocks.** Each book is judged and filled on its venue's own stamps, decisions on arrival at
-  the recording host. `--scenario <name>` instead rebuilds the arrivals from the stamps plus constant
-  delays (`[report.scenario.*]`); not with `confirm_ms`. It leaves out the time around a feed stall
-  (over 0.7 s late).
+  the recording host: the feeds' own delays cannot be changed in a replay, only the orders'.
 - **Run starts.** A run ends at each UTC midnight; the 1.5 s before it are not carried over.
 
 ## Pairs and outages

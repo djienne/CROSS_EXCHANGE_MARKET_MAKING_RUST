@@ -105,14 +105,3 @@ taker_bps = 4.5
 taker_ms = 525
 fill_notice_ms = 250
 quote_age_ms = 500
-
-# Feed-delay scenarios for `report --scenario <name>`: each venue's delay from the engine stamp the
-# collector records (Aster T, Lighter last_updated_at, Hyperliquid time) to the bot's view, ms. The
-# replay then runs on the venues' clocks (not with confirm_ms).
-# tokyo: the Tokyo VPS collector's book delays, p50 over its first hour (2026-10-10 12:18-13:26Z,
-# 144 pairs; p99 1.5 s / 0.15 s / 0.47 s). Lighter batches order_book every 50 ms; prints come
-# ~150 ms after the books on Aster and ~85 ms on Lighter, as here. This host: 163 / 131 / 362 ms.
-[report.scenario.tokyo]
-aster_ms       = 69
-lighter_ms     = 39
-hyperliquid_ms = 241

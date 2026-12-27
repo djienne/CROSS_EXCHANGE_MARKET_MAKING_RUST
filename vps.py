@@ -61,9 +61,9 @@ RECORDER = "xemm-recorder"
 FLOOR_MB = 4096
 # A VPS file is deleted only once pulled, verified and older than this (the screener's gate reads 72 h).
 KEEP_DAYS = 7
-# The local copies (both PULLS together) are capped here; the oldest go first (user 2026-11-30:
-# ~0.5 GB/day had no local limit). 20 GB holds ~5 weeks at that rate.
-LOCAL_CAP_BYTES = 20e9
+# The local copies (both PULLS together) are capped here; the oldest go first (user 2026-12-27: 30 GB
+# at most).
+LOCAL_CAP_BYTES = 30e9
 # Remote data dir, local copy, file pattern; names start with their UTC start (YYYY-MM-DDTHHMMSSZ).
 PULLS = [("/root/xemm/LIGHTER_ASTER_BOT/data", ROOT / "LIGHTER_ASTER_BOT" / "data-tokyo", "*/*.tape.zst"),
          ("/root/xemm/SCREENER/data", ROOT / "SCREENER" / "data-tokyo", "*.screen.zst")]

@@ -4,6 +4,7 @@
 //! A truncated frame ends the file; complete frames remain readable. The writer thread drops
 //! and counts lines when its queue is full, so feed handling does not wait on disk writes.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -59,7 +60,7 @@ impl Store {
 }
 
 fn write(path: &Path, header: Vec<String>, rx: Receiver<Msg>) -> Result<()> {
-    let mut buffer = Vec::new();
+    let (mut buffer, mut packer) = (Vec::new(), Packer::default());
     for line in header {
         push(&mut buffer, &line);
     }
@@ -67,7 +68,7 @@ fn write(path: &Path, header: Vec<String>, rx: Receiver<Msg>) -> Result<()> {
     loop {
         match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
             Ok(Msg::Line(line)) => {
-                push(&mut buffer, &line);
+                packer.push(&mut buffer, &line);
                 if buffer.len() >= MAX_BUFFER {
                     flush(path, &mut buffer)?;
                 }
@@ -79,6 +80,34 @@ fn write(path: &Path, header: Vec<String>, rx: Receiver<Msg>) -> Result<()> {
             flush(path, &mut buffer)?;
             due = Instant::now() + FLUSH;
         }
+    }
+}
+
+/// Writes each `B` line (`collect.rs`) as what changed: its time as the difference from the `B` line
+/// before, then each field left empty where it is the same as on the pair's line before (an age,
+/// where its stamp is). A third to a fifth smaller, and exact. One a file, on what is written: a line
+/// dropped before changes nothing.
+#[derive(Default)]
+pub struct Packer {
+    time: i64,
+    last: HashMap<String, (i64, Vec<String>)>,
+}
+
+impl Packer {
+    pub fn push(&mut self, buffer: &mut Vec<u8>, line: &str) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let Some(t) = f.get(1).filter(|_| f[0] == "B" && f.len() == 12).and_then(|t| t.parse::<i64>().ok()) else { return push(buffer, line) };
+        let stamp = |t: i64, age: &str| t - age.parse::<i64>().unwrap_or(0);
+        let last = self.last.get(f[2]);
+        let mut packed = format!("B\t{}\t{}", t - self.time, f[2]);
+        for i in 3..f.len() {
+            let same = last.is_some_and(|(at, l)| if i == 8 || i == 9 { stamp(t, f[i]) == stamp(*at, &l[i]) } else { l[i] == f[i] });
+            packed.push('\t');
+            if !same { packed.push_str(f[i]); }
+        }
+        push(buffer, &packed);
+        self.time = t;
+        self.last.insert(f[2].to_string(), (t, f.iter().map(|x| x.to_string()).collect()));
     }
 }
 
