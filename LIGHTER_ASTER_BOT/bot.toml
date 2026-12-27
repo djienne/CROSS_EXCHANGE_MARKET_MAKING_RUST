@@ -46,8 +46,8 @@ max_recovered_loss_usdc_per_hour = "0.25"
 # next 3 days, is a cost of growing it and a gain of closing it, below the required edge if need be.
 funding_guard = true
 # Each venue sees one leg only: under this price move from a liquidation, $20 clips reduce both, one
-# a minute, whatever the gap. CASHCAT, 169 days to 2026-12-27, $94 a side: 11% of the weeks would
-# have liquidated the short without it, none with it.
+# a minute, down to a -500 bps gap. CASHCAT, 169 days to 2026-12-27, $94 a side: 11% of the weeks
+# would have liquidated a leg without it; with it none, or 1-5% if an hour's move comes in jumps.
 min_liquidation_distance_pct = "30"
 
 [taker.arb.depth_guard]
