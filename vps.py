@@ -11,7 +11,9 @@
   python vps.py pull [--dry-run]  # copy closed data files home, verify, prune the VPS's old ones
                                   # and the oldest local ones past LOCAL_CAP_BYTES;
                                   # copy the VPS's runs/ (live and dry runs) to LIGHTER_ASTER_BOT/runs/tokyo/
+                                  # then the day's coin review (coin_select.py)
   python vps.py live creds|start|stop|logs|status  # the live bot, its own unit apart from the dry runs
+  python vps.py live switch COIN  # REAL ORDERS: stop it, close its pair, restart it on COIN-LH
 
 Only git-tracked files go up (uncommitted edits included, untracked files and *.env never); the
 live bot's Lighter and Hyperliquid env files go up only by `live creds`, at mode 600. Ponytail:
@@ -39,9 +41,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-# The address stays out of git: vps.env (ignored by *.env) holds `VPS_HOST=root@<ip>`.
-HOST = dict(l.split("=", 1) for l in (ROOT / "vps.env").read_text().split()
-            if "=" in l)["VPS_HOST"]
+# The address stays out of git: vps.env (ignored by *.env) holds `VPS_HOST=root@<ip>`, the live
+# market once `live switch` changed it, and AUTO_SWITCH=1 to let coin_select.py call that itself.
+ENV_FILE = ROOT / "vps.env"
+ENV = dict(l.split("=", 1) for l in ENV_FILE.read_text().split() if "=" in l)
+HOST = ENV["VPS_HOST"]
 KEY = Path.home() / ".ssh" / "id_rsa"
 REMOTE = "~/xemm/LIGHTER_ASTER_BOT"
 SERVICE = "xemm-dryrun"
@@ -106,7 +110,7 @@ WantedBy=multi-user.target
 
 # The live bot: sync never starts or restarts it, and a halt or a reboot leaves it stopped until
 # `live start`, after review. Above the dry runs and collectors: its timing is real money.
-LIVE, LIVE_MARKET = "xemm-live", "CASHCAT-LH"
+LIVE, LIVE_MARKET = "xemm-live", ENV.get("LIVE_MARKET", "CASHCAT-LH")
 LIVE_UNIT = """[Unit]
 Description=XEMM {market} LIVE (real orders)
 After=network-online.target
@@ -331,6 +335,51 @@ def live(action, flags=""):
         ssh(f"journalctl -u {LIVE} --no-pager -n 100")
     else:
         ssh(f"systemctl --no-pager status {LIVE} | head -5; true")
+
+
+def live_active():
+    return ssh(f"systemctl is-active {LIVE}; true", capture=True).stdout.strip() == "active"
+
+
+def switch(coin):
+    """Moves the live bot to `coin`: stops it, closes its pair at market (reduce-only, checked flat),
+    sets the coin to 1x cross on both venues and starts on it. Any failure ends it there, the bot
+    stopped; the same command run again goes on, `live start` goes back to the old market."""
+    global LIVE_MARKET
+    old, new = LIVE_MARKET, f"{coin}-LH"
+    if new == old or not re.fullmatch("[A-Z0-9]+", coin):
+        sys.exit(f"live switch: {coin!r} is the live coin or not a coin's name")
+    toml = ROOT / "LIGHTER_ASTER_BOT" / "bot.toml"
+    toml.write_text(with_market(toml.read_text(encoding="utf-8"), new), encoding="utf-8", newline="\n")
+    ssh(f"cat > {REMOTE}/bot.toml", stdin=toml.read_bytes())
+    print(f"== {old} -> {new}: stopping the live bot", flush=True)
+    live("stop")
+    if live_active():
+        sys.exit("live switch: the live bot is still up; nothing closed")
+    try:
+        for step in (f"close --market {old}", f"probe set-leverage --market {coin}"):
+            print(f"== {step}", flush=True)
+            # Its own unit: a dropped ssh does not cut a close in half.
+            ssh(f"systemd-run -q --wait --collect --unit {LIVE}-switch -p WorkingDirectory=/root/xemm/LIGHTER_ASTER_BOT"
+                f" /root/xemm/LIGHTER_ASTER_BOT/target/release/lighter_aster_bot {step} --i-understand-live; rc=$?;"
+                f" journalctl -u {LIVE}-switch --since -10min -o cat --no-pager | tail -25; exit $rc")
+    except subprocess.SubprocessError:
+        print(f"== live switch FAILED: the live bot is STOPPED and {old} may still be open. Read the lines above, then run"
+              f" the switch again, or `python vps.py live start` to go back to {old}.", flush=True)
+        raise
+    LIVE_MARKET = ENV["LIVE_MARKET"] = new
+    ENV_FILE.write_text("".join(f"{k}={v}\n" for k, v in ENV.items()))
+    live("start")
+    print(f"== live on {new}. Commit bot.toml if it changed; the entry gate waits for its 50 first samples.")
+
+
+def with_market(toml, market):
+    """bot.toml's text with `market` among the taker's, a copy of CASHCAT-LH's settings."""
+    if f'market_id = "{market}"' in toml:
+        return toml
+    block = re.search(r'\[\[taker\.markets\]\]\nmarket_id = "CASHCAT-LH"\n(?:.+\n)+', toml).group()
+    settings = "".join(line for line in block.splitlines(True) if not line.startswith("#"))
+    return toml.replace(block, block + "\n" + settings.replace("CASHCAT", market.removesuffix("-LH")))
 
 
 def screener_unit():
@@ -653,6 +702,8 @@ def check(argv):
         pull_runs(False)
     print("\n=== LIVE SUMMARY ===", flush=True)
     live_summary(since=since)
+    print("\n=== COIN REVIEW ===", flush=True)
+    subprocess.run([sys.executable, str(ROOT / "coin_select.py"), "--show"])
     if not live_only:
         print("\n=== DRY-RUN SUMMARY ===", flush=True)
         cmd = [sys.executable, str(ROOT / "dryrun_summary.py")] + (["--since", since] if since else [])
@@ -673,6 +724,8 @@ def main():
         screener()
     elif cmd == "live":
         flags = "".join(f" {f}" for f in ("--ack-breaker", "--reset-breaker-baseline") if f in sys.argv[3:])
+        if sys.argv[2:3] == ["switch"]:
+            return switch(sys.argv[3].upper() if len(sys.argv) > 3 else "")
         live(sys.argv[2] if len(sys.argv) > 2 else "status", flags)
     elif cmd == "pull":
         # It starts over after a dropped or hung connection: every step is idempotent.
@@ -680,10 +733,15 @@ def main():
             if attempt:
                 time.sleep(300)
             try:
-                return pull("--dry-run" in sys.argv[2:])
+                pull("--dry-run" in sys.argv[2:])
+                break
             except subprocess.SubprocessError as e:
                 print(f"  attempt {attempt + 1} failed ({getattr(e, 'returncode', 'hung')}: {e.cmd[-1][:60]})", flush=True)
-        sys.exit(1)
+        else:
+            sys.exit(1)
+        if "--dry-run" not in sys.argv[2:]:
+            # Its failure is its own: the data is home.
+            subprocess.run([sys.executable, str(ROOT / "coin_select.py")])
     elif cmd == "logs":
         n = sys.argv[2] if len(sys.argv) > 2 else "50"
         market = sys.argv[3].upper() if len(sys.argv) > 3 else "HYPE"

@@ -8,7 +8,7 @@
 | Toolchain | None needed: since 2026-12-05 `vps.py` builds the binaries on the Windows box, in an Ubuntu 22.04 + Rust 1.92 container, and uploads them. rustup, Rust 1.92 and build-essential are still installed; no Docker |
 | Code | `/root/xemm/LIGHTER_ASTER_BOT` (git-tracked files only), plus `lighter.env` and `hyperliquid.env` at mode 600 once `vps.py live creds` sent them |
 | Services | `xemm-dryrun`, `xemm-dryrun-hl`, `xemm-dryrun-lh`, `xemm-dryrun-cashcat-lh` (systemd): `run --market HYPE` / `HYPE-HL` / `HYPE-LH` / `CASHCAT-LH` `--mode dry-run --ack-breaker` (Aster-Lighter, Aster-Hyperliquid, Lighter-Hyperliquid twice), 512 MB cap each, SIGINT stop; their simulated venues take free ports (`[dry_run]` ports 0) |
-| Live | `xemm-live`: `run --market CASHCAT-LH --mode live`, REAL orders. Only `vps.py live start` starts it, never `sync` or a boot; a halt leaves it stopped. 512 MB cap, SIGINT stop (460 s), niced above the rest |
+| Live | `xemm-live`: `run --market CASHCAT-LH --mode live` (the market `live switch` last set: `LIVE_MARKET` in `vps.env`), REAL orders. Only `vps.py live start` starts it, never `sync` or a boot; a halt leaves it stopped. 512 MB cap, SIGINT stop (460 s), niced above the rest |
 | Output | `/root/xemm/LIGHTER_ASTER_BOT/runs/dry-run/` and the live bot's `runs/`, copied daily to `LIGHTER_ASTER_BOT/runs/tokyo/` (`dry-run/` there is the reports' `--dry-run` default) |
 | Collectors | `xemm-recorder` (`record --market HYPE`, 256 MB cap) → `LIGHTER_ASTER_BOT/data/HYPE/`; `xemm-screener` (`screener collect`, 400 MB cap) → `SCREENER/data/`; both enabled at boot, niced below the dry run |
 
@@ -63,6 +63,7 @@ python vps.py pull      # bring the collectors' closed files home (also daily, s
 python vps.py logs 100 HYPE-LH   # a dry run's journal tail (default 50 lines, HYPE)
 python vps.py latency   # TCP and HTTPS round trips to Aster, Lighter, Hyperliquid
 python vps.py live creds|start|stop|status|logs   # the live bot (REAL orders)
+python vps.py live switch STRK                    # move it to another coin (REAL orders)
 ```
 
 `sync` never restarts the live bot: `live stop`, then `live start`, puts it on the new build.
@@ -82,6 +83,22 @@ it: 8 minutes at load 2.7 and into swap for a two-line change, on the CPU the li
 The Windows box's WSL Ubuntu is 24.04; a binary built there needs a newer glibc than the VPS's 2.35.
 The VPS's old build trees were deleted on 2026-12-05 (0.87 GB); each `target/release/` there now
 holds only the binary its units run.
+
+## Coin review and `live switch`
+
+After each daily `pull`, `coin_select.py` replays the last 7 days of every Lighter/Hyperliquid pair
+with the live bot's rules, adds the public funding, and appends the ranking to
+`LIGHTER_ASTER_BOT/runs/coin_select.jsonl` (git-ignored). `python vps.py check` prints the last one.
+It alerts when one coin leads by over $0.15/day two days running; its header has the exact rule and
+why it only watches: over 27 days nearly all the gain of any switching rule came from one coin.
+
+`python vps.py live switch <COIN>` adds `<COIN>-LH` to `bot.toml` if it is missing (a copy of
+CASHCAT-LH's settings: commit it), stops the live bot, closes its pair at market (reduce-only,
+checked flat), sets the new coin to 1x cross on both venues, saves `LIVE_MARKET` in `vps.env` and
+starts. A failure on the way leaves the bot stopped and says so. The new market's entry gate waits
+for its 50 first samples, so the first trade can take a day or more. `AUTO_SWITCH=1` in `vps.env`
+lets an alert run it, if the live bot is up and has kept its coin for 7 days. Leave it unset until
+~8 weeks of reviews (from 2026-12-25) show that following the alerts would have paid.
 
 ## Screener collector
 

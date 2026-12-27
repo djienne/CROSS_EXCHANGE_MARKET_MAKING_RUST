@@ -35,6 +35,7 @@ and probes. Dated live-test results and model limits are in [CALIBRATION.md](LIG
 .
 ├── dryrun_summary.py       one screen per dry-run market, condensed from the two reports below
 ├── screener_summary.py     the screener's best routes so far (runs SCREENER's report in Docker)
+├── coin_select.py          the daily paper review of the live coin against the others (after `vps.py pull`)
 ├── combined_pnl.py         execution economics across both engines' records
 ├── trade_history.py        the same records as a SQLite trade history, with repair
 ├── bot_stats.py            why: edge kept per leg, entry gate, controller, simulator health

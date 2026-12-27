@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import contextlib
+import io
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import coin_select  # noqa: E402
+import vps  # noqa: E402
+
+DAY, HOUR = coin_select.DAY, coin_select.HOUR
+
+
+class ScoreTests(unittest.TestCase):
+    def test_cash_inventory_and_funding_land_on_their_day_and_the_best_day_is_left_out(self) -> None:
+        start = 20_000 * DAY
+        # Buys 2 at $10 on day 0 (cash 0.5), sells 1 on day 2 (cash 0.1); closing the last one costs 0.2.
+        taker = {"log": [[start + HOUR + 1, 2.0, 10.0, 0.5], [start + 2 * DAY + 1, -1.0, 10.0, 0.1]], "pnl_usd": 0.4}
+        # Before the first trade: nothing held. Day 1: -30 bps on $20. Day 6: 50 bps on $10. After: outside.
+        rates = {start // HOUR: 99.0, (start + DAY) // HOUR: -30.0, (start + 6 * DAY) // HOUR: 50.0, (start + 7 * DAY) // HOUR: 99.0}
+        self.assertAlmostEqual(coin_select.score(taker, rates, start), (-0.06 + 0.1 - 0.2 + 0.05) / 6)
+
+    def test_an_alert_needs_the_same_leader_far_ahead_two_days_running(self) -> None:
+        row = lambda day, top, paper=0.05, actual=-0.1: {"day": day, "live": "CASHCAT", "live_paper": paper, "live_actual": actual, "top": top}
+        first = coin_select.decide(row("2026-12-25", {"LIT": 0.21, "STRK": 0.06}), None)
+        self.assertEqual((first["ahead"], first["alert"]), (True, False))
+        verdict = lambda r, before=first: coin_select.decide(r, before)["alert"]
+        self.assertTrue(verdict(row("2026-12-26", {"LIT": 0.21})))
+        self.assertFalse(verdict(row("2026-12-26", {"STRK": 0.30, "LIT": 0.21})), "another leader")
+        self.assertFalse(verdict(row("2026-12-27", {"LIT": 0.21})), "a day without review between")
+        self.assertFalse(verdict(row("2026-12-26", {"LIT": 0.21}, actual=0.07)), "the live coin's real result counts too")
+        self.assertFalse(verdict(row("2026-12-26", {"LIT": 0.14}, paper=None, actual=-0.5)), "a losing live coin sets the bar at zero")
+
+
+class SwitchTests(unittest.TestCase):
+    """`vps.switch` against a fake ssh: the order of its steps, and that a failure starts nothing."""
+
+    def switch(self, fail: str = "", still_up: bool = False):
+        sent = []
+
+        def ssh(cmd, stdin=None, capture=False):
+            sent.append(cmd)
+            if fail and fail in cmd:
+                raise subprocess.CalledProcessError(1, ["ssh", cmd])
+            return mock.Mock(stdout="active\n" if still_up else "inactive\n")
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            (root / "LIGHTER_ASTER_BOT").mkdir()
+            toml = root / "LIGHTER_ASTER_BOT" / "bot.toml"
+            toml.write_text((ROOT / "LIGHTER_ASTER_BOT" / "bot.toml").read_text(encoding="utf-8"), encoding="utf-8")
+            env = {"VPS_HOST": "root@host"}
+            with mock.patch.multiple(vps, ssh=ssh, ROOT=root, ENV_FILE=root / "vps.env", ENV=env, LIVE_MARKET="CASHCAT-LH"):
+                try:
+                    vps.switch("STRK")
+                    error = None
+                except (subprocess.CalledProcessError, SystemExit) as e:
+                    error = e
+                saved = (root / "vps.env").read_text() if (root / "vps.env").exists() else None
+            steps = [name for cmd in sent for name, mark in (
+                ("config", "/bot.toml"), ("stop", "systemctl stop xemm-live"), ("close", "close --market CASHCAT-LH --i-understand-live"),
+                ("leverage", "probe set-leverage --market STRK --i-understand-live"), ("start", "systemctl start xemm-live"),
+                ("recorded", "--always CASHCAT,HYPE,STRK")) if mark in cmd]
+            unit = next((cmd for cmd in sent if "systemctl start xemm-live" in cmd), "")
+            return steps, saved, error, unit, toml.read_text(encoding="utf-8")
+
+    def test_it_stops_closes_sets_1x_then_starts_on_the_new_coin(self) -> None:
+        steps, saved, error, unit, toml = self.switch()
+        self.assertIsNone(error)
+        self.assertEqual(steps, ["config", "stop", "close", "leverage", "recorded", "start"])
+        self.assertEqual(saved, "VPS_HOST=root@host\nLIVE_MARKET=STRK-LH\n")
+        self.assertIn("run --market STRK-LH --mode live", unit)
+        self.assertEqual(toml.count('market_id = "STRK-LH"'), 1)
+
+    def test_a_failure_starts_nothing_and_keeps_the_old_market(self) -> None:
+        for fail, steps in (("systemctl stop", ["config", "stop"]), ("close --market", ["config", "stop", "close"]),
+                            ("set-leverage", ["config", "stop", "close", "leverage"])):
+            with self.subTest(fail):
+                done, saved, error, *_ = self.switch(fail)
+                self.assertEqual((done, saved), (steps, None))
+                self.assertIsNotNone(error)
+        done, saved, error, *_ = self.switch(still_up=True)
+        self.assertEqual((done, saved), (["config", "stop"], None), "a bot still up: nothing closed")
+        self.assertIsInstance(error, SystemExit)
+
+
+if __name__ == "__main__":
+    unittest.main()
