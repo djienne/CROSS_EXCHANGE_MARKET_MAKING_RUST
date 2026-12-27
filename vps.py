@@ -1,7 +1,7 @@
 """Run the dry runs, the market-data collectors and the live bot on the Tokyo VPS; bring their data home.
 
   python vps.py sync      # build here, upload the binary and tracked files (working tree),
-                          # restart the recorder and the dry runs that run
+                          # restart the tape recorder and the dry runs, those that run
   python vps.py latency   # TCP-connect and HTTPS round trips to the venues, from the VPS
   python vps.py status    # services, memory, disk, runs/ and data sizes
   python vps.py check [--pull] [--offline] [--live-only] [--since RFC3339]
@@ -9,6 +9,8 @@
   python vps.py logs [N] [MARKET]  # last N journal lines of a dry run (default 50, HYPE)
   python vps.py dryrun start|stop [MARKET ...]  # off unless asked: the screener replays
                           # the live rules; start one to try a new bot version before real money
+  python vps.py tape start|stop  # HYPE's raw feeds (~0.19 GB/day), off unless asked: to check the
+                          # screener or a new bot version against them
   python vps.py screener  # build here, upload and (re)start the pair screener's collector
   python vps.py pull [--dry-run]  # copy closed data files home, verify, prune the VPS's old ones
                                   # and the oldest local ones past LOCAL_CAP_BYTES;
@@ -24,9 +26,8 @@ files deleted locally stay on the VPS; if that ever matters, wipe ~/xemm/LIGHTER
 before extracting.
 
 Since 2026-10-10 the VPS collects and this PC stores (this PC's route to Tokyo stalls for tens of
-seconds): the dry runs, the tape recorder (`record --market HYPE`: Aster, Lighter and
-Hyperliquid, ~0.19 GB/day) and the screener's collector run
-permanently there and nowhere else, and a Windows scheduled task runs `pull` daily (VPS.md). Disk stays bounded: journald 200 MB, a daily timer gzips the dry run's logs past 1 GB and stops the collectors below 4 GB
+seconds): the dry runs, the tape recorder and the screener's collector run there and nowhere
+else, and a Windows scheduled task runs `pull` daily (VPS.md). Disk stays bounded: journald 200 MB, a daily timer gzips the dry run's logs past 1 GB and stops the collectors below 4 GB
 free, and `pull` deletes a VPS file only once copied, verified and KEEP_DAYS old.
 """
 import hashlib
@@ -296,7 +297,7 @@ def sync():
     ssh(f"chmod 755 /usr/local/sbin/{SERVICE}-archive && systemctl daemon-reload"
         f" && systemctl enable -q --now {SERVICE}-archive.timer")
     ssh(f"{unit_files()}cat > /etc/systemd/system/{RECORDER}.service <<'EOF'\n{RECORDER_UNIT}EOF\n"
-        f"systemctl daemon-reload && systemctl enable -q {RECORDER} && systemctl restart {RECORDER} && systemctl try-restart {UNITS}"
+        f"systemctl daemon-reload && systemctl try-restart {RECORDER} {UNITS}"
         f" && sleep 5 && systemctl --no-pager status {UNITS} {RECORDER} | grep -E '^. |Active:'")
 
 
@@ -486,7 +487,7 @@ def pull(dry_run):
         print(f"  FAILED runs/ copy ({e}); the next pull retries it", flush=True)
     if not dry_run:
         ssh(f"free=$(df -m --output=avail / | tail -1 | tr -d ' '); echo \"  VPS: $free MB free\";"
-            f" [ \"$free\" -lt {FLOOR_MB} ] || systemctl start {RECORDER} {SCREENER}")
+            f" [ \"$free\" -lt {FLOOR_MB} ] || for u in {RECORDER} {SCREENER}; do ! systemctl is-enabled -q $u || systemctl start $u; done")
 
 
 def prune_local(on_vps, dry_run):
@@ -735,6 +736,8 @@ def main():
         check(sys.argv[2:])
     elif cmd == "dryrun":
         dry_runs(sys.argv[2] if len(sys.argv) > 2 else "", [m.upper() for m in sys.argv[3:]])
+    elif cmd == "tape" and sys.argv[2:] in (["start"], ["stop"]):
+        ssh(f"systemctl {'enable' if sys.argv[2] == 'start' else 'disable'} -q --now {RECORDER}; systemctl is-active {RECORDER}; true")
     elif cmd == "screener":
         screener()
     elif cmd == "live":

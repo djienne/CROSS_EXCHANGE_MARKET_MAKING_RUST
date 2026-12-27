@@ -160,7 +160,7 @@ services:
   # Records HYPE's raw public feeds to data/HYPE/ for backtests (RUNBOOK.md, "Market data tape").
   # Stopped 2026-10-10: this PC's route to Tokyo stalls for tens of seconds, so the tape is now
   # recorded on the Tokyo VPS (VPS.md) and pulled to data-tokyo/. Behind a profile so the fleet's
-  # bare `up -d` never revives it; data/HYPE/ keeps the tapes recorded here until then.
+  # bare `up -d` never revives it; the tapes it made are deleted (2026-12-27).
   recorder:
     profiles: ["recorder"]
     build:
@@ -192,7 +192,7 @@ services:
 
   # A backtest: the dry run against the tape (data-tokyo/ or data/, see `replay --help`) instead of the live market, at its own
   # pace (RUNBOOK.md, "Backtest"). Never started by `up`; one container per window, side by side:
-  #   docker compose run -d --rm --name replay-0928 replay replay --market HYPE --from 2026-09-28T00:00:00Z --until 2026-09-29T00:00:00Z
+  #   docker compose run -d --rm --name replay-1220 replay replay --market HYPE --from 2026-12-20T00:00:00Z --until 2026-12-21T00:00:00Z
   # No network at all: a replay cannot reach a venue.
   replay:
     profiles: ["replay"]

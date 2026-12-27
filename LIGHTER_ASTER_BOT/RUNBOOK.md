@@ -311,8 +311,8 @@ Before the first start:
 `record --market HYPE` records HYPE's public feeds for [backtests](#backtest) into `data/HYPE/`.
 It runs on the Tokyo VPS as `xemm-recorder` ([VPS.md](../VPS.md)), since a stall on this PC's
 route to Tokyo is a hole in the tape, and `python vps.py pull` copies its files to
-`data-tokyo/HYPE/` here daily. This PC's own tapes, up to 2026-10-10, stay in `data/HYPE/`
-(compose service `recorder`, behind the `recorder` profile).
+`data-tokyo/HYPE/` here daily. Off since 2026-12-27: `python vps.py tape start` and `stop`. The
+tapes this PC made before 2026-10-10 are deleted (compose service `recorder`, `data/HYPE/`).
 
 - **Aster:** `depth20@100ms` (20 levels), `bookTicker` and `aggTrade`.
 - **Lighter:** `order_book` (a snapshot, then deltas: the whole book), `trade` and `market_stats`.
@@ -326,7 +326,7 @@ Every line carries its arrival time on the recording host (the VPS, NTP-synced) 
 own stamps, so the tape holds that host's feed latency too. The recorder is its own process, so
 the dry run never waits on it; `python vps.py sync` rebuilds and restarts it (a new file).
 
-**Files.** `data-tokyo/HYPE/<YYYY-MM-DD>T<HHMMSS>Z.tape.zst` (`data/HYPE/` before 2026-10-10),
+**Files.** `data-tokyo/HYPE/<YYYY-MM-DD>T<HHMMSS>Z.tape.zst` (`data/HYPE/` if recorded here),
 one per UTC day and per recorder start, named after the first line's arrival: tab-separated
 `<arrival µs>\t<kind>\t<payload>`, with the kinds listed in `src/dryrun/tape.rs`. Read a day with
 `zstd -dc data-tokyo/HYPE/<day>T*.tape.zst | head`.
@@ -347,9 +347,9 @@ on the day do not reach the bot. It reads `data-tokyo/<M>/` once a Tokyo file st
 service has no network at all and no credentials.
 
 ```bash
-docker compose run -d --rm --name replay-0928 replay replay --market HYPE --from 2026-09-28T00:00:00Z --until 2026-09-29T00:00:00Z
-docker logs -f replay-0928
-python ../dryrun_summary.py --runs runs/replay/HYPE-20260928T000000Z-20260929T000000Z-k1-standard-s0
+docker compose run -d --rm --name replay-1220 replay replay --market HYPE --from 2026-12-20T00:00:00Z --until 2026-12-21T00:00:00Z
+docker logs -f replay-1220
+python ../dryrun_summary.py --runs runs/replay/HYPE-20261220T000000Z-20261221T000000Z-k1-standard-s0
 ```
 
 Always `--rm`: the container goes when the replay ends, and its log is copied into the run

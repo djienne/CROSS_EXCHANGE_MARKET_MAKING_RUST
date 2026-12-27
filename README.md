@@ -67,7 +67,7 @@ The reports need Python 3.
 ## Dry run and the Tokyo VPS
 
 The four dry runs (`HYPE`, `HYPE-HL`, `HYPE-LH`, `CASHCAT-LH`), the recorder of HYPE's public
-feeds for backtests and the pair screener's collector run only on the Tokyo VPS ([VPS.md](VPS.md)),
+feeds for backtests (on demand) and the pair screener's collector run only on the Tokyo VPS ([VPS.md](VPS.md)),
 and the live bot (`CASHCAT-LH`) runs there in its own unit, `xemm-live` (`python vps.py live`).
 `python vps.py pull` copies their files home daily, to `LIGHTER_ASTER_BOT/runs/tokyo/` (the live
 bot's; the dry runs' in `dry-run/` there), `LIGHTER_ASTER_BOT/data-tokyo/HYPE/` and

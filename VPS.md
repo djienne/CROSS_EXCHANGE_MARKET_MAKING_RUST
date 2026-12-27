@@ -10,15 +10,14 @@
 | Services | `xemm-dryrun`, `xemm-dryrun-hl`, `xemm-dryrun-lh`, `xemm-dryrun-cashcat-lh` (systemd): `run --market HYPE` / `HYPE-HL` / `HYPE-LH` / `CASHCAT-LH` `--mode dry-run --ack-breaker` (Aster-Lighter, Aster-Hyperliquid, Lighter-Hyperliquid twice), 512 MB cap each, SIGINT stop; their simulated venues take free ports (`[dry_run]` ports 0) |
 | Live | `xemm-live`: `run --market CASHCAT-LH --mode live` (the market `live switch` last set: `LIVE_MARKET` in `vps.env`), REAL orders. Only `vps.py live start` starts it, never `sync` or a boot; a halt leaves it stopped. 512 MB cap, SIGINT stop (460 s), niced above the rest |
 | Output | `/root/xemm/LIGHTER_ASTER_BOT/runs/dry-run/` and the live bot's `runs/`, copied daily to `LIGHTER_ASTER_BOT/runs/tokyo/` (`dry-run/` there is the reports' `--dry-run` default) |
-| Collectors | `xemm-recorder` (`record --market HYPE`, 256 MB cap) → `LIGHTER_ASTER_BOT/data/HYPE/`; `xemm-screener` (`screener collect`, 400 MB cap) → `SCREENER/data/`; both enabled at boot, niced below the dry run |
+| Collectors | `xemm-screener` (`screener collect`, 400 MB cap) → `SCREENER/data/`, enabled at boot; `xemm-recorder` (`record --market HYPE`, 256 MB cap) → `LIGHTER_ASTER_BOT/data/HYPE/`, off since 2026-12-27 (user), on demand: `vps.py tape start` then `stop`; both niced below the dry run |
 
 Since 2026-10-10 the VPS collects and the Windows PC stores: this PC's route to Tokyo stalls for
 tens of seconds, which leaves holes in what it records, while the VPS's feeds are clean.
 
-Disk use is ~0.5 GB/day (measured 2026-10-12 to 10-24), ~25 days of slack on the free disk if no
-pull happens:
+Disk use is ~0.15 GB/day, ~50 days of slack on the free disk if no pull happens:
 
-- the tape 0.15-0.23 GB/day;
+- the tape, when it runs, 0.15-0.23 GB/day more;
 - the screener ~0.07 GB/day (0.12 in its first hour in the format of 2026-12-27, then ~42% less once
   only real gaps on fresh books, and only what changed, were written);
 - the dry runs' logs in `runs/dry-run` (journals, book sanity, diagnostics, equity) ~75 MB/day
@@ -42,7 +41,7 @@ pull happens:
   `runs/archive/` batch not here yet) whole, gzipped, into `LIGHTER_ASTER_BOT/runs/tokyo/` and
   writes the time to `pulled_at.txt` there, where the reports end their window.
 - The daily timer `xemm-dryrun-archive` (03:30 UTC) stops both collectors below 4 GB free, so the
-  dry runs keep their disk; the next `pull` starts them again once there is room.
+  dry runs keep their disk; the next `pull` starts those enabled again once there is room.
 - The same timer acts once those logs pass 1 GB (about every two weeks, e.g. 2026-10-24). It
   stops the dry runs that run, moves the logs to `runs/archive/<UTC time>/`, restarts them and
   gzips the logs (13x smaller, ~6 MB/day: years of the 25 GB disk). Nothing is deleted. The bot
@@ -57,8 +56,9 @@ pull happens:
 From the repository root on Windows:
 
 ```
-python vps.py sync      # build here, upload the binary and tracked files (uncommitted edits too), restart the recorder and the dry runs that run
+python vps.py sync      # build here, upload the binary and tracked files (uncommitted edits too), restart the tape recorder and the dry runs, those that run
 python vps.py dryrun start CASHCAT-LH   # try a new bot version on paper; `dryrun stop` ends it
+python vps.py tape start                # record HYPE's raw feeds, to check the screener or a new version; `tape stop`
 python vps.py status    # services, memory, disk, runs/ and data sizes
 python vps.py check     # status + live summary + dry-run summary (--pull refreshes runs/, --offline skips SSH, --live-only skips dry runs)
 python vps.py pull      # bring the collectors' closed files home (also daily, scheduled)
