@@ -84,6 +84,11 @@ cargo build --release --locked        # Rust 1.92; the Lighter signers exist for
   the gap`), and one that reduces it needs the required edge less it, without the entry gate
   (`funding guard reducing`): $20 clips, a minute apart, at a loss if waiting costs more. Rates
   missing or over 2 h old change nothing and warn. A rest under the venues' $10 minimum stays open.
+- `[taker.arb] min_liquidation_distance_pct` reduces the pair the same way once a price move that
+  small would liquidate a leg (`liquidation guard reducing`; the distance is logged every 10 min):
+  at any gap down to -500 bps, without the entry gate or the spike hold, on whatever depth there is.
+  It needs the bot running and both books fresh: a halted bot or a venue outage protects nothing.
+  It moves no money between venues: after a large move, one side is left with less room.
 - The taker refuses to start on a delisted Hyperliquid coin, on a coin whose legs' mids are over
   5% apart (two tokens under one name), and on one whose common size step is worth more than
   `max_position_mismatch_usd`: a partial fill could leave a residual that recovery cannot close

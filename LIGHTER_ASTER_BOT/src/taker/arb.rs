@@ -1082,6 +1082,7 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
     let mut tops = Tops::new();
     let mut last_spike_log_at: Option<tokio::time::Instant> = None;
     let mut last_funding_log_at: Option<tokio::time::Instant> = None;
+    let mut last_liquidation_log_at: Option<tokio::time::Instant> = None;
     let funding = (cfg.arb.funding_guard && (first_venue, hedge_venue) == (FirstVenue::Lighter, HedgeVenue::Hyperliquid))
         .then(|| crate::taker::funding::Funding::follow(&spec));
     let mut trades_executed = 0u64;
@@ -1477,15 +1478,30 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
         let (execution_enabled, _valid_lease) =
             execution_lease_enabled(&mut lease_cache, &options, &spec, now, want.is_some());
         if let Some(want) = want.as_mut() { want.granted |= execution_enabled; }
+        // Too near a liquidation the pair only shrinks: a clip a minute, at nearly any gap, on
+        // whatever depth there is.
+        let distance = liquidation_distance_pct(pos, margins, mark);
+        let rescue = cfg.arb.min_liquidation_distance_pct.zip(distance).is_some_and(|(min, distance)| distance < min);
+        if let (Some(min), Some(distance)) = (cfg.arb.min_liquidation_distance_pct, distance) {
+            let every = Duration::from_secs(if rescue { 5 } else { 600 });
+            if last_liquidation_log_at.is_none_or(|at| at.elapsed() >= every) {
+                info!("liquidation guard: market={} a {distance}% price move from liquidation (reduces under {min}%)", spec.market_id);
+                last_liquidation_log_at = Some(tokio::time::Instant::now());
+            }
+        }
+        let math = if rescue { MarketMathF64 { depth_liquidity_multiple: 1.0, ..math } } else { math };
         let find = |filter, relief_bps| best_opportunity(&cfg, &math, &aster_book, &lighter_book,
             pos_f, margins_f, options.min_size, filter, relief_bps);
         let held_pair = if pos.aster_qty > Decimal::ZERO { Direction::SellLighterBuyAster } else { Direction::SellAsterBuyLighter };
         let funding_cost = |direction| funding.as_ref().map_or(Decimal::ZERO, |f| f.cost_bps(direction));
         // What closing the pair held now saves; a flat book has nothing to reduce.
         let funding_saved = funding_cost(held_pair);
-        let Some(opp) = find(options.exposure_filter, Decimal::ZERO).or_else(|| {
-            (funding_saved > Decimal::ZERO).then(|| find(ExposureFilter::Reduce, funding_saved)).flatten()
-        }) else {
+        let opp = if rescue { find(ExposureFilter::Reduce, LIQUIDATION_RELIEF_BPS) } else {
+            find(options.exposure_filter, Decimal::ZERO).or_else(|| {
+                (funding_saved > Decimal::ZERO).then(|| find(ExposureFilter::Reduce, funding_saved)).flatten()
+            })
+        };
+        let Some(opp) = opp else {
             wait_for_scan(&scan_wake, cfg.arb.poll_interval_ms).await;
             continue;
         };
@@ -1500,12 +1516,12 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
         let held_for = lighter_book.exch_ts - since;
         let confirmed = confirm.is_zero() || held_for >= confirm;
         let prior_move = prior_move_bps(&tops, now, opp.direction);
-        let spiked = max_prior_move.zip(prior_move).is_some_and(|(max, moved)| moved > max);
+        let spiked = !rescue && max_prior_move.zip(prior_move).is_some_and(|(max, moved)| moved > max);
         let required = cfg.arb.required_gross_edge_bps();
         let reduces = exposure_effect_f64(pos_f.aster_qty, pos_f.lighter_qty, opp.direction, opp.qty_f64, &math) == ExposureEffect::Reduce;
-        // A pair that pays funding closes without the entry gate, and grows only on a gap that
-        // earns the funding back too.
-        let funding_exit = reduces && funding_saved > Decimal::ZERO;
+        // A pair that pays funding, or near a liquidation, closes without the entry gate; the first
+        // grows only on a gap that earns the funding back too.
+        let guard_exit = reduces && (rescue || funding_saved > Decimal::ZERO);
         let funding_block = !reduces && opp.gross_edge_bps - funding_cost(opp.direction) < required;
         if let Some(sanity) = book_sanity.entry_block() {
             if exposure_effect_f64(
@@ -1567,10 +1583,10 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
                 opp.margin_room_qty
             );
         }
-        // Below the required edge only the funding guard trades, by its own rule: no gate sample.
+        // Below the required edge only the two guards trade, by their own rules: no gate sample.
         let gate = if opp.gross_edge_bps < required {
             GateEvaluation { allow_execution: false, would_allow: false, threshold_bps: None,
-                sample_count: 0, decision: "funding_exit", recorded: false }
+                sample_count: 0, decision: "guard_exit", recorded: false }
         } else { entry_gate.evaluate(
             OpportunityGateInput {
                 timestamp: now,
@@ -1605,7 +1621,7 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
             },
             required,
         ) };
-        if gate.recorded || !(gate.allow_execution || funding_exit) {
+        if gate.recorded || !(gate.allow_execution || guard_exit) {
             // A visible-but-gated edge re-evaluates every poll; only log transitions
             // and a 5s heartbeat. Recorded samples (<=1/s by design) always log.
             let log_now = gate.recorded
@@ -1644,7 +1660,7 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
                 spec.market_id, opp.direction.as_str(spec.first, spec.hedge), opp.gross_edge_bps, funding_cost(opp.direction));
             last_funding_log_at = Some(tokio::time::Instant::now());
         }
-        if !(gate.allow_execution || funding_exit) || !confirmed || spiked || funding_block {
+        if !(gate.allow_execution || guard_exit) || !confirmed || spiked || funding_block {
             wait_for_scan(&scan_wake, cfg.arb.poll_interval_ms).await;
             continue;
         }
@@ -1727,7 +1743,10 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
             wait_for_scan(&scan_wake, cfg.arb.poll_interval_ms).await;
             continue;
         }
-        if funding_exit {
+        if rescue {
+            warn!("liquidation guard reducing market={} direction={} qty={} gross={}bps",
+                spec.market_id, opp.direction.as_str(spec.first, spec.hedge), opp.qty, opp.gross_edge_bps);
+        } else if guard_exit {
             info!("funding guard reducing market={} direction={} qty={} gross={}bps funding_saved={funding_saved}bps",
                 spec.market_id, opp.direction.as_str(spec.first, spec.hedge), opp.qty, opp.gross_edge_bps);
         }
@@ -1743,7 +1762,7 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
             pos,
             margins,
             // Below the required edge a trade only ever reduces, at the venues too.
-            reduce_only || opp.gross_edge_bps < required,
+            reduce_only || rescue || opp.gross_edge_bps < required,
             &execution_journal,
             &session,
         )
@@ -1997,6 +2016,22 @@ fn book_ok(book: &OrderBook, now: chrono::DateTime<Utc>, max_age_ms: i64) -> boo
         && book.is_fresh(now, max_age_ms)
 }
 
+/// The gap a liquidation guard's clip may lose: past it a book is likelier wrong than the gap real.
+const LIQUIDATION_RELIEF_BPS: Decimal = Decimal::from_parts(500, 0, 0, false, 0);
+
+/// The price move, in percent, that would liquidate the nearer of the two legs: a short's, which
+/// is the shorter one. None while flat. 20% is the largest maintenance margin of any coin of both
+/// venues (2026-12-27: Lighter 20%, Hyperliquid 16.7%).
+/// Ponytail: the equity is the last account read's, up to ~15 s old, the price is now's.
+fn liquidation_distance_pct(pos: PositionSnapshot, margins: MarginSnapshot, mark: Decimal) -> Option<Decimal> {
+    let leg = |qty: Decimal, equity: Option<Decimal>| {
+        let notional = qty.abs() * mark;
+        if notional <= Decimal::ZERO { return None; }
+        Some(((equity? / notional - Decimal::new(20, 2)) / Decimal::new(120, 4)).round_dp(1))
+    };
+    [leg(pos.aster_qty, margins.aster_equity_usd), leg(pos.lighter_qty, margins.lighter_equity_usd)].into_iter().flatten().min()
+}
+
 fn best_opportunity(
     cfg: &Config,
     math: &MarketMathF64,
@@ -2006,7 +2041,7 @@ fn best_opportunity(
     margins: MarginF64,
     min_size: bool,
     exposure_filter: ExposureFilter,
-    // Bps under the required edge that still count: what the funding guard saves by reducing.
+    // Bps under the required edge that still count: what a guard saves by reducing.
     relief_bps: Decimal,
 ) -> Option<Opportunity> {
     let required = cfg.arb.required_gross_edge_bps() - relief_bps;
@@ -4245,6 +4280,22 @@ mod tests {
             (ceiled - 0.3).abs() < 1e-12,
             "ceil should not jump f64-noisy 0.3 to 0.4, got {ceiled:?}"
         );
+    }
+
+    #[test]
+    fn a_liquidation_is_as_far_as_the_nearer_legs_short_can_rise() {
+        let pos = |qty: Decimal| PositionSnapshot { aster_qty: -qty, lighter_qty: qty };
+        let margins = margin_snapshot(dec!(15), dec!(25), Some(dec!(108.4)), Some(dec!(118.4)));
+        // CASHCAT live, 2026-12-27: $93.6 a side.
+        let distance = liquidation_distance_pct(pos(dec!(1835)), margins, dec!(0.051)).unwrap();
+        assert_eq!(distance, dec!(79.9));
+        // After that rise the short's equity is its 20% maintenance margin.
+        let (notional, rise) = (dec!(1835) * dec!(0.051), distance / dec!(100));
+        assert!((dec!(108.4) - notional * rise - dec!(0.2) * notional * (Decimal::ONE + rise)).abs() < dec!(0.1));
+        assert_eq!(liquidation_distance_pct(pos(dec!(0)), margins, dec!(0.051)), None);
+        // An equity unread says nothing of its leg; the other still counts.
+        let unread = margin_snapshot(dec!(15), dec!(25), None, Some(dec!(118.4)));
+        assert!(liquidation_distance_pct(pos(dec!(1835)), unread, dec!(0.051)).unwrap() > distance);
     }
 
     #[test]

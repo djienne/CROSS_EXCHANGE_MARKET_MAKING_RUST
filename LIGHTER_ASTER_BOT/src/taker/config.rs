@@ -51,6 +51,9 @@ impl Config {
         if self.arb.desired_notional <= Decimal::ZERO {
             bail!("arb.desired_notional must be positive");
         }
+        if self.arb.min_liquidation_distance_pct.is_some_and(|pct| pct <= Decimal::ZERO || pct >= Decimal::ONE_HUNDRED) {
+            bail!("arb.min_liquidation_distance_pct must be between 0 and 100");
+        }
         if self.arb.margin_bps < Decimal::ZERO {
             bail!("arb.margin_bps must be non-negative");
         }
@@ -263,6 +266,9 @@ pub struct ArbCfg {
     /// `taker/funding.rs`; Lighter/Hyperliquid markets only.
     #[serde(default)]
     pub funding_guard: bool,
+    /// Under this price move from a leg's liquidation the pair is reduced (`liquidation_distance_pct`).
+    #[serde(default)]
+    pub min_liquidation_distance_pct: Option<Decimal>,
 }
 
 impl Default for ArbCfg {
@@ -289,6 +295,7 @@ impl Default for ArbCfg {
             max_recovered_loss_usdc_per_hour: default_max_recovered_loss_usdc_per_hour(),
             entry_gate: EntryGateCfg::default(),
             funding_guard: false,
+            min_liquidation_distance_pct: None,
         }
     }
 }
