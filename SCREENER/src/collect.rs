@@ -665,7 +665,14 @@ async fn run_day(mut collector: Collector, pairs: &[Pair], prints: bool, store: 
             let (url, mut subscribe): (String, Vec<String>) = match venue {
                 Venue::Aster => (format!("{}/stream?streams={}", feeds::ASTER_WS, ids.iter().flat_map(|&i| ["bookTicker", "aggTrade"].map(|s| format!("{}@{s}", markets[i].symbol.to_lowercase()))).collect::<Vec<_>>().join("/")), Vec::new()),
                 Venue::Lighter => (feeds::LIGHTER_WS.to_string(), ids.iter().map(|&i| markets[i].id.expect("Lighter market id")).flat_map(|id| ["order_book", "trade"][..channels - 1].iter().map(move |c| json!({"type":"subscribe", "channel":format!("{c}/{id}")}).to_string())).collect()),
-                Venue::Hyperliquid => (feeds::hyperliquid_ws(), ids.iter().flat_map(|&i| [json!({"type":"bbo","coin":markets[i].symbol}), json!({"type":"l2Book","coin":markets[i].symbol,"fast":true}), json!({"type":"trades","coin":markets[i].symbol})].into_iter().take(channels).map(|subscription| json!({"method":"subscribe", "subscription":subscription}).to_string())).collect()),
+                Venue::Hyperliquid => (feeds::hyperliquid_ws(), ids.iter().flat_map(|&i| {
+                    let coin = &markets[i].symbol;
+                    // The full book has 5 levels, the ones in price buckets 5 far wider ones (`hyperliquid::extend`).
+                    let mut wanted = vec![json!({"type":"bbo","coin":coin}), json!({"type":"l2Book","coin":coin,"fast":true}),
+                        json!({"type":"l2Book","coin":coin,"fast":true,"nSigFigs":4}), json!({"type":"l2Book","coin":coin,"fast":true,"nSigFigs":3})];
+                    if prints { wanted.push(json!({"type":"trades","coin":coin})); }
+                    wanted
+                }).map(|subscription| json!({"method":"subscribe", "subscription":subscription}).to_string()).collect()),
             };
             if venue == Venue::Hyperliquid && url != feeds::HYPERLIQUID_WS {
                 subscribe.insert(0, json!({"method":"register", "coins":ids.iter().map(|&i| &markets[i].symbol).collect::<Vec<_>>()}).to_string());

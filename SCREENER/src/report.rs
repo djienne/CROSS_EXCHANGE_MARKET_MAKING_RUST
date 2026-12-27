@@ -62,6 +62,25 @@ pub struct Args {
     /// Only the taker (no XEMM, prints not read), each of its trades in the JSON (`log`).
     #[arg(long)]
     taker_only: bool,
+    /// Prices real orders, `ms:buy:usd:left_ms:right_ms` each, comma-separated: decided at `ms`, the
+    /// left leg bought (1) or sold (0), each filled that long after. Per order, both legs' prices at
+    /// the model's delays, then at those (`fills` in the JSON; null where not recorded).
+    #[arg(long, value_delimiter = ',', value_parser = order)]
+    fills: Vec<Order>,
+}
+
+/// When, the left leg bought?, USD, each leg's delay (`--fills`).
+type Order = (i64, bool, f64, [i64; 2]);
+
+fn order(text: &str) -> Result<Order> {
+    let f: Vec<&str> = text.split(':').collect();
+    ensure!(f.len() == 5, "{text}: not ms:buy:usd:left_ms:right_ms");
+    Ok((f[0].parse()?, f[1] == "1", f[2].parse()?, [f[3].parse()?, f[4].parse()?]))
+}
+
+fn fill_prices(states: &[State], &(t, buy_left, usd, real): &Order, model: [i64; 2]) -> [[Option<f64>; 2]; 2] {
+    let i = states.partition_point(|s| s.t <= t).checked_sub(1);
+    [model, real].map(|lags| [(Leg::Left, buy_left), (Leg::Right, !buy_left)].map(|(leg, buy)| venue_book(states, i?, leg, t + lags[leg as usize])?.price(buy, usd)))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -771,6 +790,8 @@ pub struct Score {
     pub best: &'static str,
     pub best_days_positive: usize,
     pub best_by_day: BTreeMap<i64, f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fills: Vec<[[Option<f64>; 2]; 2]>,
 }
 
 fn sum(summaries: &[Value], key: &str) -> f64 {
@@ -873,6 +894,7 @@ fn score(cfg: &Report, latency: f64, pair: &Pair, series: &Series, from: i64, ta
         best: "",
         best_days_positive: 0,
         best_by_day: BTreeMap::new(),
+        fills: Vec::new(),
     };
     let candidates = [
         ("taker", s.taker_gated.pnl_usd, &s.taker_gated.by_day),
@@ -988,7 +1010,13 @@ fn rank(cfg: &Report, lighter: &crate::config::LighterTier, args: &Args) -> Resu
         }
         let empty = Series::default();
         let mine: Vec<&Pair> = data.pairs.values().filter(|p| data.mine(&p.name)).collect();
-        scores.extend(parallel(&mine, |p| score(cfg, args.latency, p, data.series.get(&p.name).unwrap_or(&empty), data.scored.map_or(i64::MIN, |s| s.0), args.taker_only || !cfg.xemm.enabled))?);
+        scores.extend(parallel(&mine, |p| {
+            let series = data.series.get(&p.name).unwrap_or(&empty);
+            let mut s = score(cfg, args.latency, p, series, data.scored.map_or(i64::MIN, |s| s.0), args.taker_only || !cfg.xemm.enabled)?;
+            let model = [s.left_costs, s.right_costs].map(|c| c.taker_ms.round() as i64);
+            s.fills = args.fills.iter().map(|order| fill_prices(&series.states, order, model)).collect();
+            Ok(s)
+        })?);
         feed_ages(&data, &mut ages);
         for (name, s) in data.series {
             let days = up_days.entry(name).or_default();
@@ -1070,7 +1098,7 @@ mod tests {
     use crate::universe::{Market, Venue};
 
     fn args(dir: &Path, pair_groups: u64) -> Args {
-        Args { data: dir.into(), since: None, until: None, lighter: None, latency: 1.0, json: true, pair_groups: Some(pair_groups), pairs: String::new(), taker_only: false }
+        Args { data: dir.into(), since: None, until: None, lighter: None, latency: 1.0, json: true, pair_groups: Some(pair_groups), pairs: String::new(), taker_only: false, fills: vec![] }
     }
 
     fn cfg() -> Report {
@@ -1494,6 +1522,16 @@ mod tests {
         lower.taker.margin_bps = 1.0;
         assert!(rec.check(&lower, lower.lighter().unwrap(), 1.0, &data.pairs).is_err());
         assert!(rec.check(&cfg, cfg.lighter().unwrap(), 9.0, &data.pairs).is_err());
+    }
+
+    #[test]
+    fn a_real_order_is_priced_at_both_delays() {
+        let a = bbo(100.0, 100.1);
+        let states = [State { t: 0, a, l: bbo(100.4, 100.5), age: [0, 0] }, State { t: 500, a, l: bbo(100.3, 100.5), age: [0, 100] }];
+        // The 100.3 bid is stamped 400 ms: in force for a sale at 525 ms, not yet at 350.
+        let order = order("10:1:20:300:340").unwrap();
+        assert_eq!(fill_prices(&states, &order, [322, 525]), [[Some(100.1), Some(100.3)], [Some(100.1), Some(100.4)]]);
+        assert_eq!(fill_prices(&states[1..], &order, [322, 525]), [[None; 2]; 2], "nothing recorded then");
     }
 
     #[test]

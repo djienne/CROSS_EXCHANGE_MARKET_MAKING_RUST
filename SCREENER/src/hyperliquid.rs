@@ -24,7 +24,7 @@ enum Frame {
     #[serde(rename = "bbo")]
     Bbo { coin: String, time: i64, bbo: [Option<Level>; 2] },
     #[serde(rename = "l2Book")]
-    Book { coin: String, time: i64, levels: [Vec<Level>; 2] },
+    Book { coin: String, time: i64, levels: [Vec<Level>; 2], spread: Option<serde::de::IgnoredAny> },
     #[serde(rename = "trades")]
     Trades(Vec<Print>),
     // activeAssetCtx: the bot's tapes hold it (`backfill`).
@@ -42,6 +42,9 @@ const DEPTH_KEPT_MS: i64 = 2_000;
 
 #[derive(Default)]
 struct MarketState {
+    /// The last books in price buckets of 4 and 3 digits (`nSigFigs`) and their times: the depth past
+    /// the 5 levels of the full one.
+    coarse: [(Levels, i64); 2],
     first_book: i64,
     last_book: i64,
     received: i64,
@@ -61,6 +64,21 @@ pub struct Feed {
     pub duplicates: u64,
 }
 
+/// Adds to a side's levels, best first, what the coarser book holds past the last one. A bucket holds
+/// every order from the one before down to its own price, so its running total there is the book's.
+fn extend(levels: &mut Vec<(f64, f64)>, coarse: &[(f64, f64)]) {
+    let Some(&(last, _)) = levels.last() else { return };
+    let away = if coarse.first() < coarse.last() { 1.0 } else { -1.0 };
+    let (mut held, mut total) = (levels.iter().map(|l| l.1).sum::<f64>(), 0.0);
+    for &(px, size) in coarse {
+        total += size;
+        if (px - last) * away > 0.0 && total > held {
+            levels.push((px, total - held));
+            held = total;
+        }
+    }
+}
+
 impl Feed {
     pub fn reset(&mut self) { self.markets.clear(); }
 
@@ -68,7 +86,16 @@ impl Feed {
         let mut events = Vec::new();
         let book = match serde_json::from_str::<Frame>(text)? {
             Frame::Bbo { coin, time, bbo: [bid, ask] } => Some((coin, time, [Vec::from_iter(bid), Vec::from_iter(ask)], false)),
-            Frame::Book { coin, time, levels } => Some((coin, time, levels, true)),
+            // Only a book in price buckets has a `spread`. It waits for the next full one, 0.5 s at most.
+            Frame::Book { coin, time, levels: sides, spread: Some(_) } => {
+                let digits = |l: &Level| l.px.trim_matches(['0', '.']).bytes().filter(u8::is_ascii_digit).count();
+                let slot = sides.iter().flatten().map(digits).max().unwrap_or(0) <= 3;
+                if let Some(&pair) = index.get(&coin) {
+                    self.markets.entry(pair).or_default().coarse[slot as usize] = (levels(sides)?, time);
+                }
+                None
+            }
+            Frame::Book { coin, time, levels, .. } => Some((coin, time, levels, true)),
             Frame::Trades(trades) => {
                 for t in trades {
                     let Some(&pair) = index.get(&t.coin) else { continue };
@@ -100,6 +127,9 @@ impl Feed {
             if time < state.last_book { return Ok(events); }
             let mut now_at = levels(sides)?;
             if deep {
+                for (coarse, _) in state.coarse.iter().filter(|c| time - c.1 <= DEPTH_KEPT_MS) {
+                    now_at.iter_mut().zip(coarse).for_each(|(levels, coarse)| extend(levels, coarse));
+                }
                 (state.depth, state.depth_time) = (now_at.clone(), time);
             } else if let ([Some(&bid), Some(&ask)], true) = ([now_at[0].first(), now_at[1].first()], time - state.depth_time <= DEPTH_KEPT_MS) {
                 // As the bot's: the new touch, then the last snapshot's levels behind it.
@@ -177,5 +207,25 @@ mod tests {
         assert_eq!((top.held(false), top.price(false, 20.0)), (147.0, Some(99.0)));
         assert!(top.price(false, 100.0).unwrap() < 98.8);
         assert_eq!(bbo(&touch(3001)).held(false), 49.0, "a snapshot over 2 s older is no depth");
+    }
+
+    #[test]
+    fn coarser_books_add_only_what_lies_past_the_full_ones_levels() {
+        let index = HashMap::from([("X".to_string(), 0)]);
+        let mut f = Feed::default();
+        // Bids 1 at 1.2345, 2 at 1.2338, then 4 at 1.2331, 8 at 1.2290 and 16 at 1.2110 that only the
+        // buckets show; asks alike. 4 digits: 1.234 holds 1, 1.233 the next 6, 1.229 8. 3 digits:
+        // 1.23 holds 7, 1.22 8, 1.21 16.
+        let book = |time: i64, spread: &str, bids: &str, asks: &str| format!(r#"{{"channel":"l2Book","data":{{"coin":"X","time":{time},{spread}"levels":[[{bids}],[{asks}]]}}}}"#);
+        let rows = |r: &[(&str, u32)]| r.iter().map(|(px, sz)| format!(r#"{{"px":"{px}","sz":"{sz}"}}"#)).collect::<Vec<_>>().join(",");
+        let coarse = r#""spread":"0.0005","#;
+        assert!(f.events(&book(990, coarse, &rows(&[("1.23", 7), ("1.22", 8), ("1.21", 16)]), &rows(&[("1.24", 7), ("1.25", 8)])), &index, 0).unwrap().is_empty());
+        assert!(f.events(&book(1000, coarse, &rows(&[("1.234", 1), ("1.233", 6), ("1.229", 8)]), &rows(&[("1.236", 3), ("1.237", 1)])), &index, 0).unwrap().is_empty());
+        let full = |time: i64| book(time, "", &rows(&[("1.2345", 1), ("1.2338", 2)]), &rows(&[("1.2351", 1), ("1.2359", 2)]));
+        f.events(&full(1000), &index, 0).unwrap();
+        assert_eq!(f.markets[&0].depth, [vec![(1.2345, 1.0), (1.2338, 2.0), (1.233, 4.0), (1.229, 8.0), (1.21, 16.0)],
+            vec![(1.2351, 1.0), (1.2359, 2.0), (1.237, 1.0), (1.24, 3.0), (1.25, 8.0)]]);
+        f.events(&full(3001), &index, 0).unwrap();
+        assert_eq!(f.markets[&0].depth[0].len(), 2, "buckets over 2 s older are no depth");
     }
 }

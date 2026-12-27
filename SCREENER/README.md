@@ -41,8 +41,16 @@ Checked on 2026-12-27 on data already recorded (times matched within 2 s, same d
   so two feeds a few ms apart do not always pick the same one: the dry-run twin of CASHCAT finds 64%
   of the live bot's trades. The 0.8 bps the screener keeps more come mostly from the Hyperliquid leg:
   the dry run fills it as if 50 to 150 ms after the time it states. The median difference is 0.
-- On the 15 real CASHCAT trades whose books were recorded, the fill model is 1.6 bps a trade too kind
-  on average, and each leg is exact at the median.
+- Most of the 15% more CASHCAT trades come from the test: one sample a second cannot show that a gap
+  closed and came back, which restarts the bot's 500 ms hold. In 61 of the 66 the bot had logged the
+  gap as good and sent nothing. On HYPE, 153 of the 241 were gaps the dry run never saw: it re-times
+  the feeds, and has no hold to filter the brief ones.
+- **Prices.** Of the real CASHCAT trades, 13 to 15 have recorded books: the fill model is 1.6 to 4 bps a trade
+  too kind on average, exact at the median. At the time each order really filled, 12 of 13 Lighter
+  prices and 10 of 13 Hyperliquid ones are exact: the error is in when three slow or crowded orders
+  filled. Replaying the 233 real delays instead of their medians changes nothing over 3,303 moments
+  (0.15 bps), so the medians stay. `screener_summary.py --live` measures this on every new real order;
+  about 250 are needed to know it within 1 bps.
 
 ## Run
 
@@ -87,8 +95,10 @@ under 8 GB (`--pair-groups` sets how many): the same report.
   medians. Real orders vary (Hyperliquid p5 454, p95 1,268 ms): `--latency` bounds what it costs.
 - **No market impact** beyond the levels an order takes, and nobody reacts to our orders. The
   larger the order, the kinder the result.
-- **20 levels, 5 on Hyperliquid.** Depth past them is unknown, so an order that would need it is cut
-  or skipped, as in the bot.
+- **20 levels a side.** On Hyperliquid, the 5 levels of the full book, then 5 buckets of 4 digits and 5
+  of 3 (`nSigFigs`), each as fast: exact totals at each bucket's price, and a price too high by less
+  than a bucket between two. The live bot reads the 5 full levels only: enough for its $20 orders,
+  rarely for $300, where it would need these books too. Files before 2026-12-27 15:00 UTC hold the 5.
 - **No funding,** neither its cost nor the bot's `funding_guard`. `coin_select.py` (../VPS.md, "Coin review") adds it. It can outweigh the trades:
   from 2026-12-12 to 12-26 the live CASHCAT pair paid ~$0.68 net against $0.11 of trades.
 - **Position cap.** The live bot's follows its free margin; the report's is constant

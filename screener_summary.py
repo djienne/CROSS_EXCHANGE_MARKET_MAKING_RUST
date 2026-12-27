@@ -10,11 +10,13 @@ through; SCREENER/README.md explains them.
 
 --live replays the live coin alone and compares each trade with the VPS live bot's (its daily copy in
 LIGHTER_ASTER_BOT/runs/tokyo), from a day after the recording starts: the replay's gate needs samples.
+It also prices every real order on the recorded books, at the replay's delays and at the order's own.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -41,9 +43,39 @@ def found(live: list, paper: list, seconds: float) -> float:
     return n / len(live)
 
 
+def real_orders(path: Path, since_ms: float) -> list[tuple]:
+    """Each real trade's (ms, bought Lighter?, USD, both legs' delays to the fill, their prices), the
+    delays by the venues' own fill times."""
+    orders = {}
+    for line in path.read_text().splitlines():
+        x = json.loads(line)
+        legs = [x.get(k) or {} for k in ("aster_confirmation", "lighter_confirmation")]
+        times = [[e["event_time_ms"] for e in leg.get("fee_evidence") or [] if e.get("event_time_ms")] for leg in legs]
+        at = int(x["execution_id"].split("-")[0]) // 1_000_000
+        if x.get("economic_status") == "confirmed" and all(times) and at >= since_ms:
+            fills = [leg["fill"] for leg in legs]
+            orders[x["execution_id"]] = (at, "BUY_LIGHTER" in x["direction"], float(fills[0]["notional"]),
+                                         [max(t) - at for t in times], [float(f["vwap"]) for f in fills])
+    return list(orders.values())
+
+
+def fill_errors(orders: list[tuple], priced: list) -> tuple[list, list]:
+    """How much better than the real fills the replay's are, bps per leg (Lighter, Hyperliquid), for
+    each order recorded: at the replay's delays, then at the order's own."""
+    errors = ([], [])
+    for (_, buy, _, _, real), at in zip(orders, priced):
+        if None not in at[0] + at[1]:
+            for kind, prices in zip(errors, at):
+                kind.append([(r / p - 1) * (1e4 if b else -1e4) for r, p, b in zip(real, prices, (buy, not buy))])
+    return errors
+
+
 def against_live(data: str, options: list[str]) -> None:
     coin, fee = vps.LIVE_MARKET.removesuffix("-LH"), 4.5
-    pair = next((p for p in report(data, ["--pairs", f"L-H:{coin}", "--taker-only", *options])["pairs"] if p["pair"] == f"L-H:{coin}"), None)
+    orders = real_orders(vps.RUNS_COPY / f"executions_{vps.LIVE_MARKET}.jsonl", 1798374954000)  # the format's first file
+    fills = ",".join(f"{t}:{buy:d}:{usd:.2f}:{lags[0]}:{lags[1]}" for t, buy, usd, lags, _ in orders)
+    pair = next((p for p in report(data, ["--pairs", f"L-H:{coin}", "--taker-only", *(["--fills", fills] if fills else []), *options])["pairs"]
+                 if p["pair"] == f"L-H:{coin}"), None)
     first = min((p.name[:17] for p in (SCREENER / data).glob("*.screen.zst") if p.name >= "2026-12-27T12"), default=None)
     if not pair or not first:
         return print(f"no {coin} recorded yet in the format of 2026-12-27")
@@ -66,6 +98,12 @@ def against_live(data: str, options: list[str]) -> None:
         print(f"  {name:<9}{len(side):>4} trades  expected {sum(x[2] * x[3] for x in side) / usd:>6.2f} bps  realized {sum(x[2] * x[4] for x in side) / usd:>6.2f} bps  net {sum(x[5] for x in side):>+8.3f} USD")
     if live:
         print(f"  found by the screener, same way: {found(live, paper, 2):.0%} within 2 s, {found(live, paper, 60):.0%} within 60 s")
+    for name, errors in zip(("its delays", "the orders' own delays"), fill_errors(orders, pair.get("fills", []))):
+        if errors:
+            both = [sum(e) for e in errors]
+            spread = f" +-{2 * statistics.stdev(both) / len(both) ** 0.5:.1f}" if len(both) > 1 else ""
+            print(f"  {len(errors)} real orders priced at {name}: {statistics.mean(both):+.1f}{spread} bps too kind "
+                  f"(Lighter {statistics.mean(e[0] for e in errors):+.1f}, Hyperliquid {statistics.mean(e[1] for e in errors):+.1f}; median {statistics.median(both):+.1f})")
 
 
 def main() -> int:
