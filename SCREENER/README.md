@@ -32,7 +32,7 @@ Checked on 2026-12-27 on data already recorded (times matched within 2 s, same d
 | Check | Real or dry run | Screener |
 |---|---|---|
 | CASHCAT live, 2026-10-27 to 12-25: the bot's own edge samples through the screener's rules | 247 trades, 17.65 bps expected | 282 trades, 17.68 bps; 78% of the real trades found, daily count correlation 0.98 |
-| HYPE-LH dry run, 2026-11-30 to 12-14: the raw tapes through `backfill` and `report` | 553 trades, 12.37 bps expected, 0.06 realized, -$3.10 | 616 trades, 12.10 bps, 0.84 realized, -$2.94; 65% found within 2 s, 79% within 60 s; daily correlation 0.97 (trades), 0.94 ($) |
+| HYPE-LH dry run, 2026-11-30 to 12-26: the raw tapes through `backfill` and `report` | 711 trades, 12.41 bps expected, 0.03 realized, -$4.01 | 820 trades, 12.02 bps, 0.81 realized, -$3.94; 67% found within 2 s, 81% within 60 s; daily correlation 0.97 (trades), 0.95 ($) |
 
 - The first line tests the decisions only: no continuous CASHCAT book was recorded before
   2026-12-26. The live trades kept 11.7 of their 17.7 bps.
