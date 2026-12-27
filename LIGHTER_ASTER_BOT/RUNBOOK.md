@@ -98,7 +98,7 @@ tmux new -s lighter_aster_bot
 ./target/release/lighter_aster_bot run --market HYPE --mode live 2>&1 | tee -ai runs/bot-HYPE.log
 ```
 
-Docker, here or on a Linux host (see [Deploy](#deploy)):
+Docker, here or on a Linux host (see [Going live](#going-live)):
 
 ```bash
 docker compose --profile live run -d --name bot-hype bot run --market HYPE --mode live
@@ -282,11 +282,12 @@ Live timings and the calibration trials are in [CALIBRATION.md](CALIBRATION.md).
 ## Going live
 
 Live runs natively on the Tokyo VPS (`xemm-live`, [VPS.md](../VPS.md)), or in the `bot` container
-on this Windows host or another Linux host ([Deploy](#deploy)). Live refuses credential files that
+on this Windows host or another Linux host. Live refuses credential files that
 group or other can read: the `bot` container's entrypoint checks the host's env files, then copies
 them at 0600 into a memory-only tmpfs of the bot user and points `*_ENV_PATH` there. Docker Desktop
 shows every Windows bind mount as mode 777, so on this host put `XEMM_ENV_MODE_CHECK=off` in the
-`.env` beside `docker-compose.yml`.
+`.env` beside `docker-compose.yml`. A Linux host sets `XEMM_UID` and `XEMM_GID` to its own user's, and
+`ASTER_NONCE_DIR` to a directory of that user's, mode 700.
 
 Before the first start:
 
@@ -294,9 +295,7 @@ Before the first start:
    its reports agree with the simulated equity net of funding and open-position marks.
 2. The fee keys in `bot.toml` match both accounts' actual tiers.
 3. On the Tokyo VPS, `python vps.py sync` builds the binary and `python vps.py live creds` sends
-   the env files ([VPS.md](../VPS.md)); on another VPS, ship the sources, the secrets and the
-   live image with `scripts/deploy_vps.sh` ([Deploy](#deploy)); here,
-   `docker compose --profile live build bot`.
+   the env files ([VPS.md](../VPS.md)); in Docker, `docker compose --profile live build bot`.
 4. On the host, the route's read-only probes pass ([Probes](#probes)); both legs are at 1x
    cross, and Aster routes use one-way position mode.
 5. Neither venue has open orders, and positions are flat or paired.
@@ -550,33 +549,6 @@ within `max_book_staleness_ms`, so nothing that hedged before is refused, but on
 book older than the quote limit gets `emergency_slippage_bps` (90) instead of
 `normal_slippage_bps` (60): fresh-book slippage already reaches about 55 bps. The Aster side and
 Lighter-hedged markets keep `max_book_staleness_ms`.
-
-## Deploy
-
-A Docker VPS does not compile (unlike the Tokyo VPS, which builds natively and runs `xemm-live`:
-`../VPS.md`). Build the image locally and ship it:
-
-```bash
-export VPS_HOST='ubuntu@<host>' KEY="$HOME/.ssh/<deploy-key>.pem"
-scripts/deploy_vps.sh source     # bot.toml, compose, sources, signers -> ~/LIGHTER_ASTER_BOT
-scripts/deploy_vps.sh secrets    # aster.env + lighter.env, chmod 600 (once)
-scripts/deploy_vps.sh image      # docker build here, docker save | ssh docker load
-```
-
-The secrets step copies Aster/Lighter only. For a Hyperliquid route, separately place
-`hyperliquid.env` in the remote working directory with mode `600`.
-
-On the VPS, match the container user to the host user, and create the output and nonce dirs:
-
-```bash
-export XEMM_UID="$(id -u)" XEMM_GID="$(id -g)" ASTER_NONCE_DIR=/tmp/lighter-aster-nonces
-mkdir -p runs "$ASTER_NONCE_DIR" && chmod 700 "$ASTER_NONCE_DIR"
-docker compose --profile live run --rm bot probe aster-balance        # signed reads, no orders
-docker compose --profile live run --rm bot taker probe --market HYPE
-```
-
-Compose mounts this directory read-only (config, signers, env files), `runs/` read-write and
-the nonce dir at `/nonce`. It never restarts the live bot: a halt stays halted until reviewed.
 
 ## Probes
 

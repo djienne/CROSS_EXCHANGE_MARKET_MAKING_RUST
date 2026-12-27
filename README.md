@@ -45,7 +45,7 @@ and probes. Dated live-test results and model limits are in [CALIBRATION.md](LIG
 └── LIGHTER_ASTER_BOT/
     ├── bot.toml            config: [controller], [taker], [maker], [dry_run]
     ├── docker-compose.yml  services: dryrun, dryrun-hl, dryrun-lh, replay (backtest), recorder (stopped; the tape is recorded on the VPS) and bot (live, behind the `live` profile)
-    ├── scripts/            deploy_vps.sh, reset_breaker.py
+    ├── scripts/            reset_breaker.py
     ├── signers/            Lighter signer libraries (binaries, not secrets)
     ├── src/                controller/ (run), taker/, livebot/ (XEMM), dryrun/ (simulated venues)
     └── RUNBOOK.md
