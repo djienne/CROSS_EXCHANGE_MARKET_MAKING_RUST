@@ -116,27 +116,6 @@ impl Cloid {
         Cloid(b)
     }
 
-    /// Deterministic RECOVERY cloid from a market + scaled net delta. Same inputs ⇒ same
-    /// cloid.
-    ///
-    /// IMPORTANT: the venue provides NO dedupe — Lighter keys orders on the derived
-    /// `client_order_index` and happily accepts a reused one, which would cross-attribute
-    /// fills in the FillTracker. Distinct from [`Cloid::hedge`] (the `RECOVER` tag changes
-    /// the hash).
-    pub fn recovery(market: &MarketId, net_scaled: i64) -> Self {
-        let key = format!("XEMM-RECOVER-{}-{net_scaled}", market.0);
-        Self::from_key(&key)
-    }
-
-    fn from_key(key: &str) -> Self {
-        let lo = fnv1a64(key.as_bytes(), FNV_BASIS_A);
-        let hi = fnv1a64(key.as_bytes(), FNV_BASIS_B);
-        let mut b = [0u8; 16];
-        b[..8].copy_from_slice(&hi.to_be_bytes());
-        b[8..].copy_from_slice(&lo.to_be_bytes());
-        Cloid(b)
-    }
-
     /// Hex form (journal/log identity): `0x` followed by 32 lowercase hex digits. Single allocation
     /// (`hex::encode`) — this is on the fill→hedge hot path, so avoid the per-byte `format!` loop.
     pub fn to_hex(self) -> String {

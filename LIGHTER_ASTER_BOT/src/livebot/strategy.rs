@@ -4174,7 +4174,7 @@ lighter_symbol = "BTC"
         );
         strat.mark_clean_start();
         let now = mono_now_ns();
-        let cloid = crate::livebot::ids::Cloid::recovery(&"BTC".into(), 9);
+        let cloid = crate::livebot::ids::Cloid::hedge("t", "BTC", 9);
         let mut h = HedgeIntent::with_qty(cloid, "BTC".into(), Side::Sell, dec!(0.5), dec!(100), now);
         h.mark_submitted(now);
         strat.hedges.insert(cloid.to_hex(), h);
@@ -4773,7 +4773,7 @@ lighter_symbol = "BTC"
         let mut strat = live_strat(etx, htx, account.clone());
         let m: MarketId = "BTC".into();
         strat.aster_pos.insert(m.clone(), SignedPosition { qty: dec!(0.5), avg_px: dec!(100) });
-        let cloid = crate::livebot::ids::Cloid::recovery(&m, crate::livebot::fills::cum_scaled(dec!(0.5)));
+        let cloid = crate::livebot::ids::Cloid::hedge("t", &m.0, 1);
         let mut intent = HedgeIntent::with_qty(cloid, m.clone(), Side::Sell, dec!(0.2), dec!(100), 1);
         intent.recovery = true;
         intent.mark_submitted(1);

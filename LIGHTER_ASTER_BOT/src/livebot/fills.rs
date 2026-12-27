@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn hedge_lifecycle_forward_path() {
-        let mut h = HedgeIntent::with_qty(Cloid::recovery(&"BTC".into(), 1), "BTC".into(), Side::Sell, dec!(0.5), dec!(100), 0);
+        let mut h = HedgeIntent::with_qty(Cloid::hedge("t", "BTC", 1), "BTC".into(), Side::Sell, dec!(0.5), dec!(100), 0);
         h.mark_submitted(10);
         assert_eq!(h.state, HedgeState::Submitted);
         assert_eq!(h.attempts, 1);
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn hedge_times_out_when_in_flight_too_long() {
-        let mut h = HedgeIntent::with_qty(Cloid::recovery(&"BTC".into(), 1), "BTC".into(), Side::Sell, dec!(0.5), dec!(100), 0);
+        let mut h = HedgeIntent::with_qty(Cloid::hedge("t", "BTC", 1), "BTC".into(), Side::Sell, dec!(0.5), dec!(100), 0);
         h.mark_submitted(0);
         h.check_timeout(500, 1_000); // not yet
         assert!(h.state.is_in_flight());
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn cumulative_progress_is_idempotent_and_terminal_time_does_not_slide() {
-        let mut h=HedgeIntent::with_qty(Cloid::recovery(&"BTC".into(),1),"BTC".into(),Side::Sell,Decimal::new(5,1),Decimal::from(100),0);
+        let mut h=HedgeIntent::with_qty(Cloid::hedge("t", "BTC", 1),"BTC".into(),Side::Sell,Decimal::new(5,1),Decimal::from(100),0);
         assert_eq!(h.apply_progress(Decimal::new(2,1),Some(Decimal::from(20)),Some(Decimal::new(1,3)),false,10).0,Decimal::new(2,1));
         assert_eq!(h.apply_progress(Decimal::new(2,1),Some(Decimal::from(20)),Some(Decimal::new(1,3)),false,11).0,Decimal::ZERO);
         assert_eq!(h.apply_progress(Decimal::new(5,1),Some(Decimal::from(50)),Some(Decimal::new(25,4)),true,12).0,Decimal::new(3,1));

@@ -1477,7 +1477,7 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
         let (execution_enabled, _valid_lease) =
             execution_lease_enabled(&mut lease_cache, &options, &spec, now, want.is_some());
         if let Some(want) = want.as_mut() { want.granted |= execution_enabled; }
-        let find = |filter, relief_bps| best_opportunity(&cfg, &spec, &math, &aster_book, &lighter_book,
+        let find = |filter, relief_bps| best_opportunity(&cfg, &math, &aster_book, &lighter_book,
             pos_f, margins_f, options.min_size, filter, relief_bps);
         let held_pair = if pos.aster_qty > Decimal::ZERO { Direction::SellLighterBuyAster } else { Direction::SellAsterBuyLighter };
         let funding_cost = |direction| funding.as_ref().map_or(Decimal::ZERO, |f| f.cost_bps(direction));
@@ -1999,7 +1999,6 @@ fn book_ok(book: &OrderBook, now: chrono::DateTime<Utc>, max_age_ms: i64) -> boo
 
 fn best_opportunity(
     cfg: &Config,
-    spec: &MarketSpec,
     math: &MarketMathF64,
     aster: &OrderBook,
     lighter: &OrderBook,
@@ -2035,7 +2034,7 @@ fn best_opportunity(
             Some(pos.aster_qty.abs().min(pos.lighter_qty.abs()))
         } else { None };
         let Some((sizing, sell_px, buy_px, ref_px)) =
-            depth_priced_sizing(cfg, spec, math, direction, aster, lighter, pos, margins, min_size, reduce_cap)
+            depth_priced_sizing(cfg, math, direction, aster, lighter, pos, margins, min_size, reduce_cap)
         else {
             continue;
         };
@@ -2197,7 +2196,6 @@ fn build_opportunity_f64(
 /// are converted to Decimal for submission and accounting.
 fn depth_priced_sizing(
     cfg: &Config,
-    spec: &MarketSpec,
     math: &MarketMathF64,
     direction: Direction,
     aster: &OrderBook,
@@ -2287,7 +2285,6 @@ fn depth_priced_sizing(
     };
 
     let (sizing, sell_px, buy_px) = depth_price_sized_qty_f64(
-        spec,
         math,
         direction,
         sell_book,
@@ -2307,7 +2304,6 @@ fn depth_priced_sizing(
 }
 
 fn depth_price_sized_qty_f64(
-    _spec: &MarketSpec,
     math: &MarketMathF64,
     direction: Direction,
     sell_book: &OrderBook,
@@ -3179,7 +3175,7 @@ fn hedge_retry_plan(
 }
 
 async fn submit_aster_hedge_retry(
-    _cfg: &Config, spec: &MarketSpec, aster: &AsterRest, plan: HedgeRetryPlan,
+    spec: &MarketSpec, aster: &AsterRest, plan: HedgeRetryPlan,
     reduce_only: bool, timeout: Duration,
 ) -> (String, Option<FillSummary>, Option<String>, Option<String>, serde_json::Value, Vec<FeeEvidence>) {
     let start = tokio::time::Instant::now();
@@ -3261,7 +3257,7 @@ async fn try_missing_hedge_retry(
         );
         let (submit_result, fill, fill_status, submit_error, identity, fee_evidence) = match plan.venue {
             HedgeRetryVenue::Aster => match aster {
-                FirstLeg::Aster { rest, .. } => submit_aster_hedge_retry(cfg, spec, rest, plan, reduce_only, timeout).await,
+                FirstLeg::Aster { rest, .. } => submit_aster_hedge_retry(spec, rest, plan, reduce_only, timeout).await,
                 FirstLeg::Other(leg) => submit_lighter_hedge_retry(spec, leg, plan, reduce_only, timeout).await,
             },
             HedgeRetryVenue::Lighter => {
@@ -4262,7 +4258,6 @@ mod tests {
         };
         let opp = best_opportunity(
             &cfg,
-            &spec,
             &math,
             &book(dec!(99), dec!(100)),
             &book(dec!(101), dec!(101.1)),
@@ -4284,7 +4279,7 @@ mod tests {
         // Buying the first leg at 100.1 to sell the hedge at 100: about -10 bps, 16 under the
         // required 6.
         let (aster, lighter) = (book(dec!(100), dec!(100.1)), book(dec!(100), dec!(100.1)));
-        let find = |filter, relief| best_opportunity(&cfg, &spec, &math, &aster, &lighter, pos_f64(pos), margins_f64(margins()), false, filter, relief);
+        let find = |filter, relief| best_opportunity(&cfg, &math, &aster, &lighter, pos_f64(pos), margins_f64(margins()), false, filter, relief);
         assert!(find(ExposureFilter::Reduce, Decimal::ZERO).is_none() && find(ExposureFilter::Reduce, dec!(15)).is_none());
         let opp = find(ExposureFilter::Reduce, dec!(17)).expect("17 bps of funding saved pay the exit");
         assert_eq!(opp.direction, Direction::SellLighterBuyAster);
@@ -4304,7 +4299,6 @@ mod tests {
         let lighter = book(dec!(100), dec!(100.1));
         let any = best_opportunity(
             &cfg,
-            &spec,
             &math,
             &aster,
             &lighter,
@@ -4318,7 +4312,6 @@ mod tests {
         assert_eq!(any.qty, dec!(0.12));
         assert!(best_opportunity(
             &cfg,
-            &spec,
             &math,
             &aster,
             &lighter,
@@ -4349,7 +4342,6 @@ mod tests {
         );
         assert!(best_opportunity(
             &cfg,
-            &spec,
             &math,
             &aster,
             &lighter,
@@ -4365,7 +4357,6 @@ mod tests {
         let top_only_math = test_math(&top_only_cfg, &spec);
         assert!(best_opportunity(
             &top_only_cfg,
-            &spec,
             &top_only_math,
             &aster,
             &lighter,
@@ -4396,7 +4387,6 @@ mod tests {
         );
         let opp = best_opportunity(
             &cfg,
-            &spec,
             &math,
             &aster,
             &lighter,
@@ -4427,7 +4417,7 @@ mod tests {
         // tick 0 (s = 100.0601) is the first accepted step, tick -1 the last rejected.
         for tick in -20..=20 {
             let sell = dec!(100.0601) + Decimal::from(tick) * dec!(0.00001);
-            let result = best_opportunity(&cfg,&spec,&math,
+            let result = best_opportunity(&cfg,&math,
                 &book(sell,sell+dec!(0.2)), &book(dec!(98),dec!(100)),
                 PositionF64 {aster_qty:0.0,lighter_qty:0.0},margins_f64(margins()),false,ExposureFilter::Any, Decimal::ZERO);
             assert_eq!(result.map(|o| o.direction), (tick >= 0).then_some(Direction::SellAsterBuyLighter), "sell={sell}");
@@ -4582,7 +4572,7 @@ mod tests {
         let math = test_math(&cfg, &spec);
         let aster = depth_book([(dec!(103),dec!(0.5)),(dec!(102),dec!(5))],[(dec!(105),dec!(5))]);
         let lighter = depth_book([(dec!(99),dec!(5))],[(dec!(100),dec!(0.5)),(dec!(101),dec!(5))]);
-        let opp = best_opportunity(&cfg, &spec, &math, &aster, &lighter,
+        let opp = best_opportunity(&cfg, &math, &aster, &lighter,
             PositionF64 { aster_qty:0.0,lighter_qty:0.0 }, margins_f64(margins()), false, ExposureFilter::Any, Decimal::ZERO).unwrap();
         assert_eq!(opp.qty, dec!(1));
         assert_eq!(opp.sell_depth_levels_used, 2);
@@ -4599,7 +4589,7 @@ mod tests {
         spec.step = dec!(0.02);
         spec.lighter_qty_step = dec!(0.03);
         let math = test_math(&cfg, &spec);
-        let opp = best_opportunity(&cfg, &spec, &math,
+        let opp = best_opportunity(&cfg, &math,
             &book(dec!(20),dec!(20.1)), &book(dec!(19.8),dec!(19.9)),
             PositionF64 { aster_qty:0.0,lighter_qty:0.0 }, margins_f64(margins()), true, ExposureFilter::Any, Decimal::ZERO).unwrap();
         assert_eq!(opp.qty, dec!(0.54));
@@ -4614,7 +4604,7 @@ mod tests {
         cfg.arb.desired_notional = dec!(100);
         let spec = test_spec();
         let math = test_math(&cfg, &spec);
-        let opp = best_opportunity(&cfg, &spec, &math,
+        let opp = best_opportunity(&cfg, &math,
             &book(dec!(99),dec!(100)), &book(dec!(101),dec!(102)),
             PositionF64 { aster_qty:-0.2,lighter_qty:0.2 }, margins_f64(margins()), false, ExposureFilter::Reduce, Decimal::ZERO).unwrap();
         assert_eq!(opp.qty, dec!(0.2));

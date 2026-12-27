@@ -18,8 +18,7 @@ tens of seconds, which leaves holes in what it records, while the VPS's feeds ar
 Disk use is ~0.15 GB/day, ~50 days of slack on the free disk if no pull happens:
 
 - the tape, when it runs, 0.15-0.23 GB/day more;
-- the screener ~0.07 GB/day (0.12 in its first hour in the format of 2026-12-27, then ~42% less once
-  only real gaps on fresh books, and only what changed, were written);
+- the screener ~0.1 GB/day (11 MB in its first 2 h 50 with Hyperliquid's deeper books, 2026-12-27);
 - the dry runs' logs in `runs/dry-run` (journals, book sanity, diagnostics, equity) ~75 MB/day
   for the three HYPE markets together (1 GB in 13.7 days to 2026-10-24, mostly HYPE's journal);
 - the live bot's `runs/` ~2 MB/day (11 MB of equity log in 6.7 days to 2026-11-02), never

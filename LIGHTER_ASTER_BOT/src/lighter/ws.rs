@@ -31,17 +31,15 @@ pub fn stream_url(base: &str) -> String {
     }
 }
 
-/// A routed application frame: the raw JSON text plus its already-extracted top-level
-/// `type` tag. Handlers deserialize the raw text straight into typed structs
+/// A routed application frame: the raw JSON text. Handlers deserialize the raw text straight into typed structs
 /// (`serde_json::from_str`) — no intermediate `Value` tree is ever built.
 pub struct LighterFrame<'a> {
-    /// Top-level `type` (absent on untyped frames). `Cow` because JSON escapes in the
-    /// tag (legal, e.g. `"update\/order_book"`) force an owned unescape.
-    pub msg_type: Option<std::borrow::Cow<'a, str>>,
     pub raw: &'a str,
 }
 
-/// Envelope probe: deserializes ONLY the top-level `type` tag for routing.
+/// Envelope probe: deserializes ONLY the top-level `type` tag for routing (absent on untyped
+/// frames). `Cow` because JSON escapes in the tag (legal, e.g. `"update\/order_book"`) force an
+/// owned unescape.
 #[derive(serde::Deserialize)]
 struct Envelope<'a> {
     #[serde(rename = "type", borrow, default)]
@@ -291,7 +289,6 @@ where
                         // watchdog. Callbacks here are written to not panic.
                         last_data = Instant::now();
                         on_message(&LighterFrame {
-                            msg_type: env.msg_type,
                             raw: &t,
                         });
                     }
