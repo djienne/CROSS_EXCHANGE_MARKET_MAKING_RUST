@@ -91,6 +91,16 @@ struct CancelAction<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LeverageAction {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    asset: u32,
+    is_cross: bool,
+    leverage: u32,
+}
+
+#[derive(Serialize)]
 struct Envelope<'a, A> {
     action: &'a A,
     nonce: u64,
@@ -297,6 +307,14 @@ impl Client {
         }
     }
 
+    pub async fn set_1x_cross(&self, asset: &Asset) -> Result<()> {
+        match self.exchange(&LeverageAction { kind: "updateLeverage", asset: asset.index, is_cross: true, leverage: 1 }, false).await {
+            Reply::Ok(_) => Ok(()),
+            Reply::Refused(error) => bail!("Hyperliquid updateLeverage refused: {error}"),
+            Reply::Unknown(error) => bail!("Hyperliquid updateLeverage outcome unknown: {error}"),
+        }
+    }
+
     /// Signs and posts `action`; an order also carries `expiresAfter`.
     async fn exchange<A: Serialize>(&self, action: &A, expires: bool) -> Reply {
         let nonce = next_nonce();
@@ -351,6 +369,12 @@ mod tests {
         assert_eq!(hash(None, None), "dc76e4ee96d5ed33eae5fc25d0c3efd2ae108782b741627fd794be7b006eeba5");
         assert_eq!(hash(Some(&[0x11; 20]), None), "c9faf441009cc3eca3112b510bd4bde8b1643edddcdd869cabed0d86d5468f88");
         assert_eq!(hash(Some(&[0x11; 20]), Some(9_999_999)), "e82fb2a10383cb80986147f11cb09de79436a1dd8c976f3ab29bf64678b8836f");
+    }
+
+    #[test]
+    fn the_leverage_action_packs_in_the_python_sdk_key_order() {
+        let packed = rmp_serde::to_vec_named(&LeverageAction { kind: "updateLeverage", asset: 5, is_cross: true, leverage: 1 }).unwrap();
+        assert_eq!(hex::encode(&packed), "84a474797065ae7570646174654c65766572616765a5617373657405a7697343726f7373c3a86c6576657261676501");
     }
 
     #[test]

@@ -45,7 +45,7 @@ use crate::taker::connectors::{rest_book, rest_specs};
 use crate::config::{FirstVenue, HedgeVenue};
 use crate::decimal::bps_to_rate;
 use crate::taker::decimal::{common_qty_step, floor_to_step};
-use crate::taker::entry_gate::{OpportunityGate, OpportunityGateInput};
+use crate::taker::entry_gate::{GateEvaluation, OpportunityGate, OpportunityGateInput};
 use crate::taker::markets::MarketSpec;
 use crate::taker::pnl::{format_ts, market_component, ActiveSession, ColdJournal, EconomicStatus, PnlTracker, PnlUpdate, TradeLedgerRow};
 use crate::taker::types::{FeeEvidence, FeeProvenance, FillSummary, MarketId, Side};
@@ -1081,6 +1081,9 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
     let max_prior_move = markets[0].max_prior_move_bps;
     let mut tops = Tops::new();
     let mut last_spike_log_at: Option<tokio::time::Instant> = None;
+    let mut last_funding_log_at: Option<tokio::time::Instant> = None;
+    let funding = (cfg.arb.funding_guard && (first_venue, hedge_venue) == (FirstVenue::Lighter, HedgeVenue::Hyperliquid))
+        .then(|| crate::taker::funding::Funding::follow(&spec));
     let mut trades_executed = 0u64;
     let mut want: Option<Want> = None;
     let mut next_want_id = 0u64;
@@ -1474,17 +1477,15 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
         let (execution_enabled, _valid_lease) =
             execution_lease_enabled(&mut lease_cache, &options, &spec, now, want.is_some());
         if let Some(want) = want.as_mut() { want.granted |= execution_enabled; }
-        let Some(opp) = best_opportunity(
-            &cfg,
-            &spec,
-            &math,
-            &aster_book,
-            &lighter_book,
-            pos_f,
-            margins_f,
-            options.min_size,
-            options.exposure_filter,
-        ) else {
+        let find = |filter, relief_bps| best_opportunity(&cfg, &spec, &math, &aster_book, &lighter_book,
+            pos_f, margins_f, options.min_size, filter, relief_bps);
+        let held_pair = if pos.aster_qty > Decimal::ZERO { Direction::SellLighterBuyAster } else { Direction::SellAsterBuyLighter };
+        let funding_cost = |direction| funding.as_ref().map_or(Decimal::ZERO, |f| f.cost_bps(direction));
+        // What closing the pair held now saves; a flat book has nothing to reduce.
+        let funding_saved = funding_cost(held_pair);
+        let Some(opp) = find(options.exposure_filter, Decimal::ZERO).or_else(|| {
+            (funding_saved > Decimal::ZERO).then(|| find(ExposureFilter::Reduce, funding_saved)).flatten()
+        }) else {
             wait_for_scan(&scan_wake, cfg.arb.poll_interval_ms).await;
             continue;
         };
@@ -1500,6 +1501,12 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
         let confirmed = confirm.is_zero() || held_for >= confirm;
         let prior_move = prior_move_bps(&tops, now, opp.direction);
         let spiked = max_prior_move.zip(prior_move).is_some_and(|(max, moved)| moved > max);
+        let required = cfg.arb.required_gross_edge_bps();
+        let reduces = exposure_effect_f64(pos_f.aster_qty, pos_f.lighter_qty, opp.direction, opp.qty_f64, &math) == ExposureEffect::Reduce;
+        // A pair that pays funding closes without the entry gate, and grows only on a gap that
+        // earns the funding back too.
+        let funding_exit = reduces && funding_saved > Decimal::ZERO;
+        let funding_block = !reduces && opp.gross_edge_bps - funding_cost(opp.direction) < required;
         if let Some(sanity) = book_sanity.entry_block() {
             if exposure_effect_f64(
                 pos_f.aster_qty,
@@ -1560,7 +1567,11 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
                 opp.margin_room_qty
             );
         }
-        let gate = entry_gate.evaluate(
+        // Below the required edge only the funding guard trades, by its own rule: no gate sample.
+        let gate = if opp.gross_edge_bps < required {
+            GateEvaluation { allow_execution: false, would_allow: false, threshold_bps: None,
+                sample_count: 0, decision: "funding_exit", recorded: false }
+        } else { entry_gate.evaluate(
             OpportunityGateInput {
                 timestamp: now,
                 direction: opp.direction.as_str(spec.first, spec.hedge),
@@ -1590,11 +1601,11 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
                 aster_book_age_ms: aster_book.age_ms(now),
                 lighter_book_age_ms: lighter_book.age_ms(now),
                 prior_move_bps: prior_move,
-                force_record: execution_enabled && confirmed && !spiked,
+                force_record: execution_enabled && confirmed && !spiked && !funding_block,
             },
-            cfg.arb.required_gross_edge_bps(),
-        );
-        if gate.recorded || !gate.allow_execution {
+            required,
+        ) };
+        if gate.recorded || !(gate.allow_execution || funding_exit) {
             // A visible-but-gated edge re-evaluates every poll; only log transitions
             // and a 5s heartbeat. Recorded samples (<=1/s by design) always log.
             let log_now = gate.recorded
@@ -1627,7 +1638,13 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
                 prior_move.unwrap_or_default(), max_prior_move.unwrap_or_default());
             last_spike_log_at = Some(tokio::time::Instant::now());
         }
-        if !gate.allow_execution || !confirmed || spiked {
+        if funding_block && gate.allow_execution && confirmed
+            && last_funding_log_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
+            info!("funding guard holding the gap market={} direction={} gross={}bps funding_cost={}bps required={required}bps",
+                spec.market_id, opp.direction.as_str(spec.first, spec.hedge), opp.gross_edge_bps, funding_cost(opp.direction));
+            last_funding_log_at = Some(tokio::time::Instant::now());
+        }
+        if !(gate.allow_execution || funding_exit) || !confirmed || spiked || funding_block {
             wait_for_scan(&scan_wake, cfg.arb.poll_interval_ms).await;
             continue;
         }
@@ -1710,6 +1727,10 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
             wait_for_scan(&scan_wake, cfg.arb.poll_interval_ms).await;
             continue;
         }
+        if funding_exit {
+            info!("funding guard reducing market={} direction={} qty={} gross={}bps funding_saved={funding_saved}bps",
+                spec.market_id, opp.direction.as_str(spec.first, spec.hedge), opp.qty, opp.gross_edge_bps);
+        }
         begin_execution(&execution_epoch);
         if let Some(want) = want.as_mut() { want.attempted = true; }
         let execution_result = execute_opportunity(
@@ -1721,7 +1742,8 @@ pub async fn run(mut cfg: Config, markets: Vec<MarketCfg>, options: RunOptions, 
             &opp,
             pos,
             margins,
-            reduce_only,
+            // Below the required edge a trade only ever reduces, at the venues too.
+            reduce_only || opp.gross_edge_bps < required,
             &execution_journal,
             &session,
         )
@@ -1985,8 +2007,10 @@ fn best_opportunity(
     margins: MarginF64,
     min_size: bool,
     exposure_filter: ExposureFilter,
+    // Bps under the required edge that still count: what the funding guard saves by reducing.
+    relief_bps: Decimal,
 ) -> Option<Opportunity> {
-    let required = cfg.arb.required_gross_edge_bps();
+    let required = cfg.arb.required_gross_edge_bps() - relief_bps;
     // f64 mirror of `required` for the cheap pre-filter; a non-representable Decimal
     // falls back to NEG_INFINITY, which disables early skipping (never fails open).
     let required_f = decimal_to_f64(required).unwrap_or(f64::NEG_INFINITY);
@@ -4245,11 +4269,26 @@ mod tests {
             pos_f64(pos),
             margins_f64(margins()),
             false,
-            ExposureFilter::Reduce,
+            ExposureFilter::Reduce, Decimal::ZERO
         )
         .expect("reduce opportunity should be selected");
         assert_eq!(opp.direction, Direction::SellLighterBuyAster);
         assert_eq!(opp.qty, dec!(0.13));
+    }
+
+    #[test]
+    fn funding_saved_lowers_the_edge_of_the_reducing_side_alone() {
+        let (cfg, spec) = (test_cfg(), test_spec());
+        let math = test_math(&cfg, &spec);
+        let pos = PositionSnapshot { aster_qty: dec!(-1), lighter_qty: dec!(1) };
+        // Buying the first leg at 100.1 to sell the hedge at 100: about -10 bps, 16 under the
+        // required 6.
+        let (aster, lighter) = (book(dec!(100), dec!(100.1)), book(dec!(100), dec!(100.1)));
+        let find = |filter, relief| best_opportunity(&cfg, &spec, &math, &aster, &lighter, pos_f64(pos), margins_f64(margins()), false, filter, relief);
+        assert!(find(ExposureFilter::Reduce, Decimal::ZERO).is_none() && find(ExposureFilter::Reduce, dec!(15)).is_none());
+        let opp = find(ExposureFilter::Reduce, dec!(17)).expect("17 bps of funding saved pay the exit");
+        assert_eq!(opp.direction, Direction::SellLighterBuyAster);
+        assert!(opp.gross_edge_bps < dec!(-9.9) && opp.expected_net_usd < Decimal::ZERO);
     }
 
     #[test]
@@ -4272,7 +4311,7 @@ mod tests {
             pos_f64(pos),
             margins_f64(margins()),
             false,
-            ExposureFilter::Any,
+            ExposureFilter::Any, Decimal::ZERO
         )
         .expect("increasing opportunity exists");
         assert_eq!(any.direction, Direction::SellAsterBuyLighter);
@@ -4286,7 +4325,7 @@ mod tests {
             pos_f64(pos),
             margins_f64(margins()),
             false,
-            ExposureFilter::Reduce,
+            ExposureFilter::Reduce, Decimal::ZERO
         )
         .is_none());
     }
@@ -4317,7 +4356,7 @@ mod tests {
             pos_f64(pos),
             margins_f64(margins()),
             false,
-            ExposureFilter::Any,
+            ExposureFilter::Any, Decimal::ZERO
         )
         .is_none());
 
@@ -4333,7 +4372,7 @@ mod tests {
             pos_f64(pos),
             margins_f64(margins()),
             false,
-            ExposureFilter::Any,
+            ExposureFilter::Any, Decimal::ZERO
         )
         .is_some());
     }
@@ -4364,7 +4403,7 @@ mod tests {
             pos_f64(pos),
             margins_f64(margins()),
             false,
-            ExposureFilter::Any,
+            ExposureFilter::Any, Decimal::ZERO
         )
         .expect("depth-priced opportunity should remain profitable");
         assert_eq!(opp.direction, Direction::SellAsterBuyLighter);
@@ -4390,7 +4429,7 @@ mod tests {
             let sell = dec!(100.0601) + Decimal::from(tick) * dec!(0.00001);
             let result = best_opportunity(&cfg,&spec,&math,
                 &book(sell,sell+dec!(0.2)), &book(dec!(98),dec!(100)),
-                PositionF64 {aster_qty:0.0,lighter_qty:0.0},margins_f64(margins()),false,ExposureFilter::Any);
+                PositionF64 {aster_qty:0.0,lighter_qty:0.0},margins_f64(margins()),false,ExposureFilter::Any, Decimal::ZERO);
             assert_eq!(result.map(|o| o.direction), (tick >= 0).then_some(Direction::SellAsterBuyLighter), "sell={sell}");
         }
     }
@@ -4544,7 +4583,7 @@ mod tests {
         let aster = depth_book([(dec!(103),dec!(0.5)),(dec!(102),dec!(5))],[(dec!(105),dec!(5))]);
         let lighter = depth_book([(dec!(99),dec!(5))],[(dec!(100),dec!(0.5)),(dec!(101),dec!(5))]);
         let opp = best_opportunity(&cfg, &spec, &math, &aster, &lighter,
-            PositionF64 { aster_qty:0.0,lighter_qty:0.0 }, margins_f64(margins()), false, ExposureFilter::Any).unwrap();
+            PositionF64 { aster_qty:0.0,lighter_qty:0.0 }, margins_f64(margins()), false, ExposureFilter::Any, Decimal::ZERO).unwrap();
         assert_eq!(opp.qty, dec!(1));
         assert_eq!(opp.sell_depth_levels_used, 2);
         assert_eq!(opp.buy_depth_levels_used, 2);
@@ -4562,7 +4601,7 @@ mod tests {
         let math = test_math(&cfg, &spec);
         let opp = best_opportunity(&cfg, &spec, &math,
             &book(dec!(20),dec!(20.1)), &book(dec!(19.8),dec!(19.9)),
-            PositionF64 { aster_qty:0.0,lighter_qty:0.0 }, margins_f64(margins()), true, ExposureFilter::Any).unwrap();
+            PositionF64 { aster_qty:0.0,lighter_qty:0.0 }, margins_f64(margins()), true, ExposureFilter::Any, Decimal::ZERO).unwrap();
         assert_eq!(opp.qty, dec!(0.54));
         assert_eq!(opp.qty % spec.step, Decimal::ZERO);
         assert_eq!(opp.qty % spec.lighter_qty_step, Decimal::ZERO);
@@ -4577,7 +4616,7 @@ mod tests {
         let math = test_math(&cfg, &spec);
         let opp = best_opportunity(&cfg, &spec, &math,
             &book(dec!(99),dec!(100)), &book(dec!(101),dec!(102)),
-            PositionF64 { aster_qty:-0.2,lighter_qty:0.2 }, margins_f64(margins()), false, ExposureFilter::Reduce).unwrap();
+            PositionF64 { aster_qty:-0.2,lighter_qty:0.2 }, margins_f64(margins()), false, ExposureFilter::Reduce, Decimal::ZERO).unwrap();
         assert_eq!(opp.qty, dec!(0.2));
         assert_eq!(opp.direction, Direction::SellLighterBuyAster);
     }

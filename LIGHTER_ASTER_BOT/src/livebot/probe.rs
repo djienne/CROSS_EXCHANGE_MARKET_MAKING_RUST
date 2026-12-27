@@ -79,6 +79,7 @@ pub async fn run(cfg: &Config, check: &str, target: Option<String>, i_understand
         "aster-open-orders" => probe_aster_open_orders(cfg, &target).await,
         "aster-place-cancel" => probe_aster_place_cancel(cfg, &target, i_understand_live).await,
         "leverage" | "live-leverage" => probe_leverage(cfg, &target).await,
+        "set-leverage" => set_leverage(cfg, &target, i_understand_live).await,
         "lighter-balance" => probe_lighter_balance(cfg, &target).await,
         "lighter-open-orders" => probe_lighter_open_orders(cfg, &target).await,
         "lighter-order-dry-run" => probe_lighter_order_dry_run(cfg, &target).await,
@@ -87,7 +88,7 @@ pub async fn run(cfg: &Config, check: &str, target: Option<String>, i_understand
         "hl-balance" | "hl-place-cancel" | "hl-market" => crate::hyperliquid::probe::run(check, &target, i_understand_live, max_usd).await,
         other => bail!(
             "unknown probe '{other}'. Available: aster-balance, aster-positions, aster-open-orders, \
-             aster-place-cancel, leverage, lighter-balance, lighter-open-orders, lighter-order-dry-run, lighter-market, hl-hedge, hl-balance, hl-place-cancel, hl-market"
+             aster-place-cancel, leverage, set-leverage, lighter-balance, lighter-open-orders, lighter-order-dry-run, lighter-market, hl-hedge, hl-balance, hl-place-cancel, hl-market"
         ),
     }
 }
@@ -597,6 +598,36 @@ pub async fn hedge_leverage_gate(cfg: &Config, coin: &str) -> Result<()> {
         tracing::info!("leverage gate: {coin} = 1x on {hedge_venue:?}");
     }
     Ok(())
+}
+
+/// Sets `coin` to 1x cross on Lighter and Hyperliquid, then waits for [`hedge_leverage_gate`] to
+/// read it back. No order, but it signs with the live Lighter key: stop the live bot first,
+/// whatever its market (one nonce sequence a key).
+async fn set_leverage(cfg: &Config, coin: &str, i_understand_live: bool) -> Result<()> {
+    if !i_understand_live {
+        bail!("set-leverage changes the real accounts: re-run with --i-understand-live");
+    }
+    let _locks = [HedgeVenue::Lighter, HedgeVenue::Hyperliquid].map(|venue| crate::controller::lock_leg(venue, coin)).into_iter().collect::<Result<Vec<_>>>()?;
+    let market = |hedge_venue| MarketCfg { aster_symbol: String::new(), hl_coin: coin.to_string(), hedge_venue, market_id: None };
+    // Both clients before the first change.
+    let on_lighter = rest_specs::build_market_specs(&[market(HedgeVenue::Lighter)], &cfg.live).await?;
+    let on_hyperliquid = rest_specs::build_market_specs(&[market(HedgeVenue::Hyperliquid)], &cfg.live).await?;
+    let hl = HyperliquidHedge::new(&cfg.live.hyperliquid.base_url, HyperliquidCreds::from_env()?, &on_hyperliquid).await?;
+    let lighter = build_lighter(cfg, &on_lighter).await?;
+    let stop = CancellationToken::new();
+    let _stop = stop.clone().drop_guard();
+    let _streams = lighter.start_private_streams(stop);
+    lighter.wait_ready(&on_lighter[0].market_id, std::time::Duration::from_secs(20)).await?;
+    lighter.set_1x_cross(&on_lighter[0].market_id).await?;
+    hl.set_1x_cross(&on_hyperliquid[0].market_id).await?;
+    for _ in 0..4 {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if hedge_leverage_gate(cfg, coin).await.is_ok() {
+            println!("{coin}: 1x cross on Lighter and Hyperliquid");
+            return Ok(());
+        }
+    }
+    hedge_leverage_gate(cfg, coin).await
 }
 
 /// Aster's part of [`close`]: its open orders cancelled, then XEMM's reduce-only MARKET until flat.

@@ -76,6 +76,11 @@ impl HyperliquidHedge {
             .collect()
     }
 
+    /// Sets `market`'s coin to 1x cross.
+    pub async fn set_1x_cross(&self, market: &MarketId) -> Result<()> {
+        self.client.set_1x_cross(self.assets.get(market).with_context(|| format!("no Hyperliquid asset for {}", market.0))?).await
+    }
+
     /// The leverage set on `market`'s coin.
     pub async fn leverage(&self, market: &MarketId) -> Result<Decimal> {
         let coin = &self.assets.get(market).with_context(|| format!("no Hyperliquid asset for {}", market.0))?.coin;

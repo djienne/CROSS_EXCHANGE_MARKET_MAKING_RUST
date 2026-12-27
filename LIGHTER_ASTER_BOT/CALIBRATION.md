@@ -160,6 +160,12 @@ account value, cost $0.165 (fees $0.072, funding ~0).
   to 11-11 the short received ~$0.47 on Lighter (public rates on the recorded position) and the
   long paid $0.51 on Hyperliquid (`userFunding`): a carry of ~0, as over the first 7 days, with
   Lighter's hourly rate swinging by up to ±3-9 bps. No trade report shows funding; equity holds it.
+- **Funding persists** (2026-12-27; public hourly rates of 78 Lighter/Hyperliquid coins, 11-19 to
+  12-26): when a pair's last 24 h netted over 5 bps, the next 72 h had the same sign 85-92% of the
+  time and netted 1.2x as much. It comes in spikes: from 12-12 to 12-26 the live CASHCAT pair paid
+  ~$0.68, 49 bps of it in two days, against $0.11 of trades. Replayed on 71 coins from 11-23 to
+  12-25, each alone at a $90 cap, the guard (`taker/funding.rs`) added $5.5 (XTEN left out) to a
+  sum of about $56: 25 coins better, 18 worse, the worst by $0.27, both halves of the period up.
 - A forced close mid-cycle pays the premium back; the screener's profit comes from round trips
   over days. Two hours of one-way trades test the mechanics, not the economics.
 

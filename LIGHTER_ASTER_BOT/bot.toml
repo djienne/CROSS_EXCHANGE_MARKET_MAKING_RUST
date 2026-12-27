@@ -42,6 +42,9 @@ poll_interval_ms = 10
 max_book_staleness_ms = 2000
 max_recovered_failures_per_hour = 3
 max_recovered_loss_usdc_per_hour = "0.25"
+# Lighter/Hyperliquid markets: the funding a pair paid over the last 24 h, expected again over the
+# next 3 days, is a cost of growing it and a gain of closing it, below the required edge if need be.
+funding_guard = true
 
 [taker.arb.depth_guard]
 enabled = true

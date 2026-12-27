@@ -260,6 +260,9 @@ pub struct ArbCfg {
     pub max_recovered_loss_usdc_per_hour: Decimal,
     #[serde(default)]
     pub entry_gate: EntryGateCfg,
+    /// `taker/funding.rs`; Lighter/Hyperliquid markets only.
+    #[serde(default)]
+    pub funding_guard: bool,
 }
 
 impl Default for ArbCfg {
@@ -285,6 +288,7 @@ impl Default for ArbCfg {
             max_recovered_failures_per_hour: default_max_recovered_failures_per_hour(),
             max_recovered_loss_usdc_per_hour: default_max_recovered_loss_usdc_per_hour(),
             entry_gate: EntryGateCfg::default(),
+            funding_guard: false,
         }
     }
 }

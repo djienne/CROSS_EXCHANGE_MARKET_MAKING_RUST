@@ -220,6 +220,15 @@ pub fn lighter_funding(text: &str) -> Option<(String, i64, Decimal)> {
     Some((market, at_ms * 1_000, rate))
 }
 
+/// Hyperliquid `fundingHistory` rows: the settlements and their signed hourly rates.
+pub fn hyperliquid_funding(rows: &Value) -> Result<Vec<(String, i64, Decimal)>> {
+    rows.as_array().context("fundingHistory is not a list")?.iter().map(|row| {
+        let coin = row["coin"].as_str().context("fundingHistory without a coin")?;
+        let at_ms = row["time"].as_i64().context("fundingHistory without a time")?;
+        Ok((coin.to_string(), at_ms * 1_000, dec(row, "fundingRate")?))
+    }).collect()
+}
+
 /// A Lighter order-book sequence, followed exactly as the bot follows its own.
 #[derive(Debug, Clone, Default)]
 pub struct Sequence {
@@ -677,8 +686,8 @@ impl Upstream {
         self.sequences.clear();
     }
 
-    /// Follows the venue's real feeds under the API `base`, reconnecting forever (and Aster's
-    /// funding estimate).
+    /// Follows the venue's real feeds under the API `base`, reconnecting forever (and polls Aster's
+    /// funding estimate and Hyperliquid's settled rates).
     pub fn follow(self, base: &str) {
         match self.venue {
             Venue::Aster => {
@@ -686,7 +695,10 @@ impl Upstream {
                 tokio::spawn(aster_upstream(crate::connectors::aster::ws_root(base), self));
             }
             Venue::Lighter => drop(tokio::spawn(lighter_upstream(crate::lighter::ws::stream_url(base), self))),
-            Venue::Hyperliquid => drop(tokio::spawn(hyperliquid_upstream(crate::connectors::hyperliquid::ws_url(base), self))),
+            Venue::Hyperliquid => {
+                tokio::spawn(hyperliquid_funding_poll(base.to_string(), self.markets.clone(), self.inputs.clone()));
+                tokio::spawn(hyperliquid_upstream(crate::connectors::hyperliquid::ws_url(base), self));
+            }
         }
     }
 }
@@ -725,9 +737,7 @@ async fn lighter_upstream(url: String, up: Upstream) {
 /// Hyperliquid closes a connection that sent nothing for 60 s; its ping is an app message.
 const HYPERLIQUID_PING: Duration = Duration::from_secs(20);
 
-/// The Hyperliquid `l2Book` and `bbo` of `up`'s coins. Ponytail: no funding, so a simulated Hyperliquid position pays none
-/// (hourly on the venue; about $0.001 an hour on a $60 hedge at 11 % a year). Add it from
-/// `activeAssetCtx` if positions grow.
+/// The Hyperliquid `l2Book` and `bbo` of `up`'s coins.
 async fn hyperliquid_upstream(ws_url: String, mut up: Upstream) {
     let subscriptions = up.markets.iter().flat_map(|coin| crate::connectors::hyperliquid::subscriptions(coin)).collect();
     hyperliquid_stream(ws_url, subscriptions, "dry-run upstream Hyperliquid", |wire| match wire {
@@ -817,6 +827,26 @@ async fn aster_funding_poll(rest_base: String, symbols: Vec<String>, inputs: mps
     aster_premium_poll(rest_base, symbols, "dry-run funding poll", |body| aster_premium(body, &inputs)).await
 }
 
+/// Hands the core each Hyperliquid coin's settled hourly rates, forever: a settlement shows seconds
+/// after it, within the core's shift, and the core takes each once.
+async fn hyperliquid_funding_poll(rest_base: String, coins: Vec<String>, inputs: mpsc::UnboundedSender<Input>) {
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("a plain client");
+    let mut tick = tokio::time::interval(FUNDING_POLL);
+    loop {
+        tick.tick().await;
+        for coin in &coins {
+            let body = json!({"type": "fundingHistory", "coin": coin, "startTime": wall_us() / 1_000 - 3_600_000});
+            let rates = crate::hyperliquid::client::info(&client, &rest_base, body).await.and_then(|rows| hyperliquid_funding(&rows));
+            match rates {
+                Ok(rates) => for (market, exch_us, rate) in rates {
+                    let _ = inputs.send(Input::Funding { venue: Venue::Hyperliquid, market, exch_us, rate });
+                },
+                Err(e) => tracing::warn!("dry-run funding poll for {coin}: {e:#}"),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -854,6 +884,8 @@ pub(crate) mod tests {
 
         assert_eq!(aster_funding(ASTER_PREMIUM).unwrap(), ("HYPEUSDT".into(), 1_790_236_800_000_000, dec!(0.00003154)));
         assert_eq!(lighter_funding(LIGHTER_STATS), Some(("24".into(), 1_790_233_200_002_000, dec!(-0.000006))));
+        let rows = json!([{"coin": "CASHCAT", "fundingRate": "-0.0000125", "premium": "0.0001499657", "time": 1_798_329_600_058i64}]);
+        assert_eq!(hyperliquid_funding(&rows).unwrap(), [("CASHCAT".into(), 1_798_329_600_058_000, dec!(-0.0000125))]);
     }
 
     /// A Lighter order-book message in the venue's shape (a snapshot's `begin_nonce` is 0).

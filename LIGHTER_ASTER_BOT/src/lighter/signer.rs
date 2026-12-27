@@ -71,6 +71,15 @@ type SignCreateOrderFn = unsafe extern "C" fn(
     c_int,      // api_key_index
     c_longlong, // account_index
 ) -> SignedTxResponse;
+/// As SDK 1.0.2-1.0.4, whose library this is (same SHA-256); later ones add a `skip_nonce`.
+type SignUpdateLeverageFn = unsafe extern "C" fn(
+    c_int,      // market_index
+    c_int,      // initial margin fraction, 10000 / leverage
+    c_int,      // margin_mode
+    c_longlong, // nonce
+    c_int,      // api_key_index
+    c_longlong, // account_index
+) -> SignedTxResponse;
 type CreateAuthTokenFn = unsafe extern "C" fn(c_longlong, c_int, c_longlong) -> StrOrErr;
 
 /// A signed transaction ready to send: (tx_type, tx_info json, tx_hash).
@@ -88,6 +97,7 @@ pub struct Signer {
     create_client: CreateClientFn,
     check_client: CheckClientFn,
     sign_create_order: SignCreateOrderFn,
+    sign_update_leverage: SignUpdateLeverageFn,
     create_auth_token: CreateAuthTokenFn,
 }
 
@@ -140,6 +150,7 @@ impl Signer {
             create_client: sym!(b"CreateClient\0", CreateClientFn),
             check_client: sym!(b"CheckClient\0", CheckClientFn),
             sign_create_order: sym!(b"SignCreateOrder\0", SignCreateOrderFn),
+            sign_update_leverage: sym!(b"SignUpdateLeverage\0", SignUpdateLeverageFn),
             create_auth_token: sym!(b"CreateAuthToken\0", CreateAuthTokenFn),
         };
 
@@ -227,6 +238,12 @@ impl Signer {
                 self.account_index,
             )
         };
+        self.decode(r)
+    }
+
+    /// Sets a market to 1x cross.
+    pub fn sign_1x_cross(&self, market_index: i32, nonce: i64, api_key_index: i32) -> Result<SignedTx> {
+        let r = unsafe { (self.sign_update_leverage)(market_index, 10_000, MARGIN_MODE_CROSS, nonce, api_key_index, self.account_index) };
         self.decode(r)
     }
 
@@ -328,6 +345,12 @@ mod tests {
             ("BaseAmount", 150), ("Price", 250_000), ("IsAsk", 1), ("Type", 0), ("TimeInForce", 2),
             ("ReduceOnly", 0), ("Nonce", 5),
         ] {
+            assert_eq!(info[field], value, "{field} in {info}");
+        }
+
+        let info: serde_json::Value = serde_json::from_str(&signer.sign_1x_cross(24, 6, key).unwrap().tx_info).unwrap();
+        for (field, value) in [("AccountIndex", account), ("ApiKeyIndex", key.into()), ("MarketIndex", 24),
+            ("InitialMarginFraction", 10_000), ("MarginMode", 0), ("Nonce", 6)] {
             assert_eq!(info[field], value, "{field} in {info}");
         }
     }

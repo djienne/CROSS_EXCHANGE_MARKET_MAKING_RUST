@@ -64,7 +64,7 @@ cargo build --release --locked        # Rust 1.92; the Lighter signers exist for
   `[[maker.markets]]` entries: `"lighter"` by default (`HYPE`), `"hyperliquid"` for `HYPE-HL`.
   The engines send Hyperliquid IOCs only; resting orders exist only in probes. Live, a
   Hyperliquid route reads `hyperliquid.env` ([Probes](#probes)), and the leverage gate wants 1x
-  on both legs: set the Hyperliquid market to 1x cross first.
+  on both legs: `probe set-leverage` ([Probes](#probes)) sets them.
 - A `[[taker.markets]]` entry with `first_venue = "lighter"` has no `aster_symbol` and no
   `[[maker.markets]]` entry, and must hedge on Hyperliquid: `HYPE-LH` takes both sides on Lighter
   HYPE and Hyperliquid HYPE. `run` starts the taker alone, with the taker's own account snapshot
@@ -78,6 +78,12 @@ cargo build --release --locked        # Rust 1.92; the Lighter signers exist for
   off) also holds the gap while either venue's touch moved more than that toward it in the last
   1.5 s (local clock), logging `spike guard holding the gap`. Each recorded opportunity carries
   that move as `prior_move_bps`.
+- `[taker.arb] funding_guard` (Lighter/Hyperliquid markets) counts the net funding a pair paid over
+  the last 24 h, from both venues' public hourly rates read every 10 min, as what it will pay next:
+  a trade that grows the paying side needs the required edge plus that cost (`funding guard holding
+  the gap`), and one that reduces it needs the required edge less it, without the entry gate
+  (`funding guard reducing`): $20 clips, a minute apart, at a loss if waiting costs more. Rates
+  missing or over 2 h old change nothing and warn. A rest under the venues' $10 minimum stays open.
 - The taker refuses to start on a delisted Hyperliquid coin, on a coin whose legs' mids are over
   5% apart (two tokens under one name), and on one whose common size step is worth more than
   `max_position_mismatch_usd`: a partial fill could leave a residual that recovery cannot close
@@ -188,7 +194,7 @@ The venue model targets AWS Tokyo timings, with estimates where measurements are
   and has per-type limits, so the model can miss 429s) and 1200 Hyperliquid weight/min.
 - **Accounts**: one cross account per venue from the `[dry_run]` balances. Fees come from the
   bot's own fee keys, so the dry run cannot catch a wrong one. Funding follows the public
-  rates at Aster and Lighter settlement times; Hyperliquid funding is not simulated.
+  rates at each venue's settlement times.
   A maintenance-margin breach is reported, not liquidated.
 
 The four dry runs run only on the Tokyo VPS (`../VPS.md`); `python vps.py pull` copies their
@@ -580,6 +586,9 @@ the nonce dir at `/nonce`. It never restarts the live bot: a halt stays halted u
   HYPE` for Hyperliquid account reads). `taker run --markets HYPE --observe-only` scans and
   records entry-gate history without orders, and `probe lighter-order-dry-run` signs IOC and
   native market plans without submitting them.
+- **Account settings:** `probe set-leverage --market STRK --i-understand-live` sets the coin to 1x
+  cross on Lighter and Hyperliquid and reads it back. It sends no order, but signs with the live
+  Lighter key: only while no live bot runs, whatever its market.
 - **Real orders:** run these only with explicit approval. Each needs `--i-understand-live`, a flat
   start and no open orders, takes its venue's leg lock (so it refuses beside a live `run`), prints
   each step's latency, and ends by checking flat with no orders.
