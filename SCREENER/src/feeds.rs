@@ -1,6 +1,6 @@
 //! The venues' public websockets, followed until stopped: connect and write timeouts, a silence
 //! watchdog, keepalive pings, reconnect backoff capped at 5 s, and subscriptions
-//! paced under Lighter's limit of 200 sent messages a minute.
+//! paced under the limits on sent messages: Lighter's 200 a minute, Hyperliquid's 2,000 (per IP).
 
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Dozens of markets update every second, so this long without a frame is a dead connection.
 const SILENCE: Duration = Duration::from_secs(30);
 const PING_EVERY: Duration = Duration::from_secs(20);
-const SUBSCRIBE_EVERY: Duration = Duration::from_millis(350);
+const SUBSCRIBE_EVERY: Duration = Duration::from_millis(50);
+const SUBSCRIBE_EVERY_LIGHTER: Duration = Duration::from_millis(350);
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 /// What a connection delivers: a text frame, or the end of its session.
@@ -68,7 +69,7 @@ async fn session(url: &str, subscribe: &[String], on: &mut impl FnMut(Wire<'_>))
     let (mut write, mut read) = ws.split();
     let mut pending = subscribe.iter();
     let mut next = pending.next();
-    let mut pace = tokio::time::interval(SUBSCRIBE_EVERY);
+    let mut pace = tokio::time::interval(if url == LIGHTER_WS { SUBSCRIBE_EVERY_LIGHTER } else { SUBSCRIBE_EVERY });
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut watchdog = tokio::time::interval(Duration::from_secs(5));
     let mut last_frame = Instant::now();
