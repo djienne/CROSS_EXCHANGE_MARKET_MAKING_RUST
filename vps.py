@@ -1,12 +1,14 @@
 """Run the dry runs, the market-data collectors and the live bot on the Tokyo VPS; bring their data home.
 
   python vps.py sync      # build here, upload the binary and tracked files (working tree),
-                          # (re)start dry runs + recorder
+                          # restart the recorder and the dry runs that run
   python vps.py latency   # TCP-connect and HTTPS round trips to the venues, from the VPS
   python vps.py status    # services, memory, disk, runs/ and data sizes
   python vps.py check [--pull] [--offline] [--live-only] [--since RFC3339]
-                          # one-shot status + live summary + dry-run summary
+                          # one-shot status + live summary + summary of the dry runs that run
   python vps.py logs [N] [MARKET]  # last N journal lines of a dry run (default 50, HYPE)
+  python vps.py dryrun start|stop [MARKET ...]  # off unless asked: the screener replays
+                          # the live rules; start one to try a new bot version before real money
   python vps.py screener  # build here, upload and (re)start the pair screener's collector
   python vps.py pull [--dry-run]  # copy closed data files home, verify, prune the VPS's old ones
                                   # and the oldest local ones past LOCAL_CAP_BYTES;
@@ -165,9 +167,11 @@ used=$(du -cm $LOGS 2>/dev/null | tail -1 | cut -f1)
 [ "$used" -ge "${{1:-1024}}" ] || exit 0
 dest=../archive/$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$dest"
-systemctl stop {UNITS}
+up=""
+for u in {UNITS}; do if systemctl is-active -q $u; then up="$up $u"; fi; done
+[ -z "$up" ] || systemctl stop $up
 for f in $LOGS; do if [ -f "$f" ]; then mv "$f" "$dest/"; fi; done
-systemctl start {UNITS}
+[ -z "$up" ] || systemctl start $up
 nice gzip -9 "$dest"/*
 echo "archived $used MB of logs to $dest"
 """
@@ -292,8 +296,16 @@ def sync():
     ssh(f"chmod 755 /usr/local/sbin/{SERVICE}-archive && systemctl daemon-reload"
         f" && systemctl enable -q --now {SERVICE}-archive.timer")
     ssh(f"{unit_files()}cat > /etc/systemd/system/{RECORDER}.service <<'EOF'\n{RECORDER_UNIT}EOF\n"
-        f"systemctl daemon-reload && systemctl enable -q {UNITS} {RECORDER} && systemctl restart {UNITS} {RECORDER}"
+        f"systemctl daemon-reload && systemctl enable -q {RECORDER} && systemctl restart {RECORDER} && systemctl try-restart {UNITS}"
         f" && sleep 5 && systemctl --no-pager status {UNITS} {RECORDER} | grep -E '^. |Active:'")
+
+
+def dry_runs(action, markets):
+    """Starts or stops the dry runs of `markets` (all of them if none is named), now and at boot."""
+    units = " ".join(u for u, m in DRY_RUNS.items() if not markets or m in markets)
+    if action not in ("start", "stop") or not units or not set(markets) <= set(DRY_RUNS.values()):
+        sys.exit(f"python vps.py dryrun start|stop [{' '.join(DRY_RUNS.values())}]")
+    ssh(f"{unit_files()}systemctl daemon-reload; systemctl {'enable' if action == 'start' else 'disable'} -q --now {units}; systemctl is-active {UNITS}; true")
 
 
 def unit_files():
@@ -705,7 +717,7 @@ def check(argv):
     live_summary(since=since)
     print("\n=== COIN REVIEW ===", flush=True)
     subprocess.run([sys.executable, str(ROOT / "coin_select.py"), "--show"])
-    if not live_only:
+    if not live_only and (offline or "active" in ssh(f"systemctl is-active {UNITS}; true", capture=True).stdout.split()):
         print("\n=== DRY-RUN SUMMARY ===", flush=True)
         cmd = [sys.executable, str(ROOT / "dryrun_summary.py")] + (["--since", since] if since else [])
         subprocess.run(cmd, check=True)
@@ -721,6 +733,8 @@ def main():
         status()
     elif cmd == "check":
         check(sys.argv[2:])
+    elif cmd == "dryrun":
+        dry_runs(sys.argv[2] if len(sys.argv) > 2 else "", [m.upper() for m in sys.argv[3:]])
     elif cmd == "screener":
         screener()
     elif cmd == "live":

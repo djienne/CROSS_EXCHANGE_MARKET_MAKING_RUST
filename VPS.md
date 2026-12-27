@@ -43,7 +43,7 @@ pull happens:
 - The daily timer `xemm-dryrun-archive` (03:30 UTC) stops both collectors below 4 GB free, so the
   dry runs keep their disk; the next `pull` starts them again once there is room.
 - The same timer acts once those logs pass 1 GB (about every two weeks, e.g. 2026-10-24). It
-  stops the dry runs, moves the logs to `runs/archive/<UTC time>/`, restarts the dry runs and
+  stops the dry runs that run, moves the logs to `runs/archive/<UTC time>/`, restarts them and
   gzips the logs (13x smaller, ~6 MB/day: years of the 25 GB disk). Nothing is deleted. The bot
   appends to these logs and never reads them back, so they move only while it is stopped.
 - journald is capped at 200 MB.
@@ -56,7 +56,8 @@ pull happens:
 From the repository root on Windows:
 
 ```
-python vps.py sync      # build here, upload the binary and tracked files (uncommitted edits too), restart the dry runs and recorder
+python vps.py sync      # build here, upload the binary and tracked files (uncommitted edits too), restart the recorder and the dry runs that run
+python vps.py dryrun start CASHCAT-LH   # try a new bot version on paper; `dryrun stop` ends it
 python vps.py status    # services, memory, disk, runs/ and data sizes
 python vps.py check     # status + live summary + dry-run summary (--pull refreshes runs/, --offline skips SSH, --live-only skips dry runs)
 python vps.py pull      # bring the collectors' closed files home (also daily, scheduled)
