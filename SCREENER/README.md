@@ -97,8 +97,8 @@ under 8 GB (`--pair-groups` sets how many): the same report.
   larger the order, the kinder the result.
 - **20 levels a side.** On Hyperliquid, the 5 levels of the full book, then 5 buckets of 4 digits and 5
   of 3 (`nSigFigs`), each as fast: exact totals at each bucket's price, and a price too high by less
-  than a bucket between two. The live bot reads the 5 full levels only: enough for its $20 orders,
-  rarely for $300, where it would need these books too. Files before 2026-12-27 13:56 UTC hold the 5.
+  than a bucket between two. The bot's live connector reads
+  the same books; the dry run only the 5 full levels. Files before 2026-12-27 13:56 UTC hold the 5.
 - **No funding,** neither its cost nor the bot's `funding_guard`. `coin_select.py` (../VPS.md, "Coin review") adds it. It can outweigh the trades:
   from 2026-12-12 to 12-26 the live CASHCAT pair paid ~$0.68 net against $0.11 of trades.
 - **Position cap.** The live bot's follows its free margin; the report's is constant
