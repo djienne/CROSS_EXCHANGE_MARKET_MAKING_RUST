@@ -92,6 +92,8 @@ def against_live(data: str, options: list[str]) -> None:
     paper = [(t / 1e3, base > 0, abs(base) * mid, edge, net / (abs(base) * mid) * 1e4 + fee, net) for t, base, mid, net, edge in pair["taker_gated"].get("log", [])]
     live, paper = ([x for x in side if start <= x[0] < end] for side in (live, paper))
     day = lambda s: datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%d %H:%M")
+    if start >= end:
+        return print(f"{vps.LIVE_MARKET}: nothing to compare yet, the recording is replayed from {day(start)} UTC on")
     print(f"{vps.LIVE_MARKET}, {day(start)} to {day(end)} UTC, before funding")
     for name, side in (("live", live), ("screener", paper)):
         usd = sum(x[2] for x in side) or 1

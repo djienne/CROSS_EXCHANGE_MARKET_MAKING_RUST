@@ -9,7 +9,7 @@
 //! and the async driver ([`run_strategy`]) that turns decisions into [`ExecCommand`]s and
 //! folds fills into the hedge/risk state machine.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -737,6 +737,8 @@ pub struct Strategy {
     /// A safety cancel-all is pending; local maker slots are not trusted until a fresh
     /// account snapshot proves no bot-owned Aster orders remain.
     sweep_pending: Option<SweepState>,
+    /// Markets a clean sweep has covered since their gate closed: another would find the same nothing.
+    swept_closed: HashSet<MarketId>,
     /// Rolling one-minute budget of Aster REST commands successfully enqueued by the strategy.
     aster_cmd_times_ns: VecDeque<i64>,
     /// Local freeze/backoff deadline after an Aster HTTP 429 / code -1003 notification.
@@ -880,6 +882,7 @@ impl Strategy {
             clean_start: false,
             frozen: false,
             sweep_pending: None,
+            swept_closed: HashSet::new(),
             aster_cmd_times_ns: VecDeque::new(),
             aster_rate_limited_until_ns: 0,
             aster_429_count: 0,
@@ -1620,6 +1623,7 @@ impl Strategy {
                 self.orders.on_closed(&m, side);
             }
             self.sweep_pending = None;
+            self.swept_closed.extend(self.quote_suppressed.keys().cloned());
             warn!("safety sweep confirmed clean by account snapshot");
             self.journal.reason(now_ns, "safety_sweep_clean", None, sweep.reason);
             return;
@@ -1828,6 +1832,9 @@ impl Strategy {
                     && r != MAKER_GATE_NETWORK_PAUSE
                     // Yielding cancels both sides itself.
                     && r != MAKER_GATE_YIELDED
+                    // Swept clean and nothing rests: sweeping on (2026-12-27, a 13 min Lighter
+                    // outage) spent Lighter's 60 reads a minute, and the taker's recovery halted.
+                    && !(self.swept_closed.contains(market) && self.orders.live_slots().iter().all(|(m, _)| m != market))
                     && (self.cfg.live.cancel_all_on_gate_close
                         || (user_stream_stale && self.cfg.live.cancel_all_on_user_stream_stale));
                 if should_sweep {
@@ -1836,6 +1843,7 @@ impl Strategy {
                 false
             }
             None => {
+                self.swept_closed.remove(market);
                 // Gate open. If we had logged a suppression, announce the resume with its duration.
                 if let Some((since_ns, prev_r, logged)) = self.quote_suppressed.remove(market) {
                     if logged {
@@ -4466,6 +4474,31 @@ lighter_symbol = "BTC"
         assert!(!strat.note_quote_gate(&m, 301));
         assert!(strat.sweep_pending.is_none(), "frozen gate must not re-add the just-cleared sweep");
         assert!(erx.try_recv().is_err(), "no new CancelAllBot should be queued");
+    }
+
+    #[test]
+    fn a_long_feed_outage_is_swept_once_until_the_gate_reopens() {
+        let account = AccountState::default();
+        let (etx, mut erx) = tokio::sync::mpsc::channel(128);
+        let (htx, _hrx) = tokio::sync::mpsc::channel(16);
+        let mut strat = live_strat(etx, htx, account.clone());
+        let m: MarketId = "BTC".into();
+        let start = crate::hotpath::clock::mono_now_ns();
+        account.publish(funded_snapshot(start, dec!(0), dec!(0)));
+        strat.mark_clean_start();
+        // `live_strat`'s books are fresh at `start` only: a minute without any, an account read every 2 s.
+        let mut outage = |strat: &mut Strategy, from: i64| {
+            for t in (0..30).map(|i| from + i * 2_000_000_000) {
+                assert!(!strat.note_quote_gate(&m, t));
+                account.publish(funded_snapshot(t + 1, dec!(0), dec!(0)));
+                strat.drive_safety_sweep(t + 2);
+            }
+            std::iter::from_fn(|| erx.try_recv().ok()).filter(|c| matches!(c, ExecCommand::CancelAllBot)).count()
+        };
+        assert_eq!(outage(&mut strat, start + 60_000_000_000), 1);
+        account.publish(funded_snapshot(start, dec!(0), dec!(0)));
+        assert!(strat.note_quote_gate(&m, start), "the books are fresh again");
+        assert_eq!(outage(&mut strat, start + 120_000_000_000), 1);
     }
 
     #[tokio::test]
