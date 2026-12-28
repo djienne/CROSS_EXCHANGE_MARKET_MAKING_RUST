@@ -538,9 +538,12 @@ def pull_runs(dry_run):
 
 
 def status():
+    guards = f"journalctl -u {LIVE} -o cat --no-pager --since -1day | grep -aE"
     ssh(f"systemctl --no-pager status {UNITS} {LIVE} | grep -E '^. |Active:|Memory:'; free -h; df -h /; du -sh {REMOTE}/runs/*; "
         f"systemctl list-timers {SERVICE}-archive.timer --no-pager | head -2; "
         f"echo recorder: $(systemctl is-active {RECORDER}) screener: $(systemctl is-active {SCREENER}); "
+        # The live bot's guards: the last reading of each, and what they closed in the last day.
+        f"{guards} '(liquidation|funding) guard:' | tail -2; {guards} 'guard reducing' | tail -5; "
         f"du -sh {REMOTE}/data/* ~/xemm/SCREENER/data 2>/dev/null; true")
 
 
