@@ -94,9 +94,11 @@ It alerts when one coin leads by over $0.15/day two days running; its header has
 what to expect: over 27 days nearly all the gain of any switching rule came from one coin.
 
 `python vps.py live switch <COIN>` adds `<COIN>-LH` to `bot.toml` if it is missing (a copy of
-CASHCAT-LH's settings: commit it), stops the live bot, closes its pair at market (reduce-only,
-checked flat), sets the new coin to 1x cross on both venues, saves `LIVE_MARKET` in `vps.env` and
-starts. A failure on the way leaves the bot stopped and says so. The new market's entry gate waits
+CASHCAT-LH's settings: commit it), stops the live bot, sets the new coin to 1x cross on both venues
+and checks that its orders can be signed (refused: back on the old coin), closes the old pair at market
+(reduce-only, checked flat), saves `LIVE_MARKET` in `vps.env` and starts. A failure from the close on
+leaves the bot stopped and says so. Before all that, `vps.py paper`
+makes a paper trade of the coin, or nothing is touched; `live start` too refuses a coin or a binary without one. The new market's entry gate waits
 for its 50 first samples, so the first trade can take a day or more. `AUTO_SWITCH=1` in `vps.env`
 lets an alert run it, if the live bot is up and has kept its coin for 7 reviews. On since 2026-12-28
 (user); delete the line to stop it. It closes at market whatever the moment costs, needs this PC on for

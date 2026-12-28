@@ -52,12 +52,12 @@ const _: () = assert!(std::mem::size_of::<SignedTxResponse>() == 40);
 const _: () = assert!(std::mem::align_of::<SignedTxResponse>() == 8);
 const _: () = assert!(std::mem::size_of::<StrOrErr>() == 16);
 
-// ---- extern fn signatures (argtypes verified in signer_client.py) ----
+// ---- extern fn signatures: SDK 1.3.3's, whose library this is (same SHA-256; its .h file) ----
 type CreateClientFn =
     unsafe extern "C" fn(*const c_char, *const c_char, c_int, c_int, c_longlong) -> *mut c_char;
 type CheckClientFn = unsafe extern "C" fn(c_int, c_longlong) -> *mut c_char;
 type SignCreateOrderFn = unsafe extern "C" fn(
-    c_int,      // market_index
+    c_longlong, // market_index
     c_longlong, // client_order_index
     c_longlong, // base_amount
     c_int,      // price
@@ -67,15 +67,21 @@ type SignCreateOrderFn = unsafe extern "C" fn(
     c_int,      // reduce_only
     c_int,      // trigger_price
     c_longlong, // order_expiry
+    c_longlong, // integrator account, 0 = none
+    c_int,      // integrator taker fee
+    c_int,      // integrator maker fee
+    u8,         // self-trade behavior, 0 = the resting order expires
+    u8,         // self-trade equality, 0 = by account
+    u8,         // skip_nonce
     c_longlong, // nonce
     c_int,      // api_key_index
     c_longlong, // account_index
 ) -> SignedTxResponse;
-/// As SDK 1.0.2-1.0.4, whose library this is (same SHA-256); later ones add a `skip_nonce`.
 type SignUpdateLeverageFn = unsafe extern "C" fn(
-    c_int,      // market_index
+    c_longlong, // market_index
     c_int,      // initial margin fraction, 10000 / leverage
     c_int,      // margin_mode
+    u8,         // skip_nonce
     c_longlong, // nonce
     c_int,      // api_key_index
     c_longlong, // account_index
@@ -223,7 +229,7 @@ impl Signer {
     ) -> Result<SignedTx> {
         let r = unsafe {
             (self.sign_create_order)(
-                market_index,
+                market_index.into(),
                 client_order_index,
                 base_amount,
                 price,
@@ -233,6 +239,7 @@ impl Signer {
                 reduce_only as c_int,
                 trigger_price,
                 order_expiry,
+                0, 0, 0, 0, 0, 0,
                 nonce,
                 api_key_index,
                 self.account_index,
@@ -243,7 +250,7 @@ impl Signer {
 
     /// Sets a market to 1x cross.
     pub fn sign_1x_cross(&self, market_index: i32, nonce: i64, api_key_index: i32) -> Result<SignedTx> {
-        let r = unsafe { (self.sign_update_leverage)(market_index, 10_000, MARGIN_MODE_CROSS, nonce, api_key_index, self.account_index) };
+        let r = unsafe { (self.sign_update_leverage)(market_index.into(), 10_000, MARGIN_MODE_CROSS, 0, nonce, api_key_index, self.account_index) };
         self.decode(r)
     }
 
@@ -303,7 +310,8 @@ mod tests {
         }
         let _native = NATIVE.lock().unwrap_or_else(|e| e.into_inner());
         let creds = LighterCreds::dry_run();
-        let (account, key) = (creds.account_index, creds.api_key_index);
+        // A key index of its own: the library keeps the first client a key was given, and its venue.
+        let (account, key) = (creds.account_index, creds.api_key_index + 1);
         // A venue holding the dry-run public key. CheckClient compares it with the key the
         // library derives from the private one, so it passes only for a matching pair.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -334,14 +342,15 @@ mod tests {
         let request = venue.join().unwrap();
         assert!(request.starts_with("GET /api/v1/apikeys?"), "{request}");
 
-        // The fields the dry-run venue reads from a signed order.
+        // The fields the dry-run venue reads from a signed order. XTEN's index: until 2026-12-28 the
+        // library (SDK 1.0.4) refused any over 254, and each XTEN order live.
         let tx = signer
-            .sign_create_order(24, 11, 150, 250_000, true, ORDER_TYPE_LIMIT, TIF_POST_ONLY, false,
+            .sign_create_order(5628, 11, 150, 250_000, true, ORDER_TYPE_LIMIT, TIF_POST_ONLY, false,
                 NIL_TRIGGER_PRICE, DEFAULT_28_DAY_ORDER_EXPIRY, 5, key)
             .unwrap();
         let info: serde_json::Value = serde_json::from_str(&tx.tx_info).unwrap();
         for (field, value) in [
-            ("AccountIndex", account), ("ApiKeyIndex", key.into()), ("MarketIndex", 24), ("ClientOrderIndex", 11),
+            ("AccountIndex", account), ("ApiKeyIndex", key.into()), ("MarketIndex", 5628), ("ClientOrderIndex", 11),
             ("BaseAmount", 150), ("Price", 250_000), ("IsAsk", 1), ("Type", 0), ("TimeInForce", 2),
             ("ReduceOnly", 0), ("Nonce", 5),
         ] {

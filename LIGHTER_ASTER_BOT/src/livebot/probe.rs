@@ -575,7 +575,7 @@ pub async fn close(cfg: &Config, target: &str, venues: &[CloseVenue], i_understa
 
 /// `run`'s leverage gate for a route with no Aster leg, which XEMM's own gate (`run.rs`) never
 /// sees: `coin` must be 1x on Lighter (cross) and on Hyperliquid, so a venue refuses an order
-/// beyond the account's equity.
+/// beyond the account's equity. Lighter's signer must also accept an order there.
 pub async fn hedge_leverage_gate(cfg: &Config, coin: &str) -> Result<()> {
     let dry = cfg.live.dry_run;
     for hedge_venue in [HedgeVenue::Lighter, HedgeVenue::Hyperliquid] {
@@ -586,8 +586,9 @@ pub async fn hedge_leverage_gate(cfg: &Config, coin: &str) -> Result<()> {
             HedgeVenue::Lighter => {
                 let creds = if dry { LighterCreds::dry_run() } else { LighterCreds::from_env()? };
                 let live = &cfg.live.lighter;
-                LighterExchange::new_lighter(live.base_url.clone(), Path::new(&live.signers_dir), creds, &specs, live.fill_timeout_ms, live.ws_account_max_age_ms)
-                    .await?.get_leverage(id).await?
+                let lighter = LighterExchange::new_lighter(live.base_url.clone(), Path::new(&live.signers_dir), creds, &specs, live.fill_timeout_ms, live.ws_account_max_age_ms).await?;
+                lighter.check_orders_sign(id)?;
+                lighter.get_leverage(id).await?
             }
             HedgeVenue::Hyperliquid => {
                 let creds = if dry { HyperliquidCreds::dry_run() } else { HyperliquidCreds::from_env()? };

@@ -330,6 +330,10 @@ def live(action, flags=""):
                     tar.addfile(info, f)
         ssh(f"umask 077 && tar -x --no-same-owner -C {REMOTE} && chmod 600 {REMOTE}/*.env && ls -l {REMOTE}/*.env", stdin=buf.getvalue())
     elif action == "start":
+        if ssh(f"grep -qsxF \"$({fingerprint(LIVE_MARKET)})\" {REMOTE}/runs/paper_ok || systemctl is-active -q {LIVE}; echo $?",
+               capture=True).stdout.strip() != "0":
+            sys.exit(f"live start: this binary has made no paper trade of {LIVE_MARKET}: python vps.py paper {LIVE_MARKET}")
+
         def unit(flags):
             return (f"cat > /etc/systemd/system/{LIVE}.service <<'EOF'\n{LIVE_UNIT.format(market=LIVE_MARKET, flags=flags)}EOF\n"
                     "systemctl daemon-reload")
@@ -351,18 +355,56 @@ def live(action, flags=""):
         ssh(f"systemctl --no-pager status {LIVE} | head -5; true")
 
 
+def fingerprint(market):
+    """Shell: one line for `market` and the exact bot and Lighter signer the live bot would run."""
+    return f"cd {REMOTE} && {{ sha256sum target/release/lighter_aster_bot signers/*linux-amd64.so; echo {market}; }} | sha256sum"
+
+
+def paper_trade(market, minutes=60):
+    """What `live start` demands of a new coin, binary or signer: a dry run of `market`, in a folder of its
+    own and its entry rules opened so that it trades soon, fills both legs of a trade with no error first.
+    On 2026-12-28 XTEN went live without it, and none of its Lighter orders could be signed."""
+    toml = with_market((ROOT / "LIGHTER_ASTER_BOT" / "bot.toml").read_text(encoding="utf-8"), market)
+    for old, new in ((r"^margin_bps = .*", 'margin_bps = "0"'), (r"^hyperliquid_taker_fee_bps = .*", 'hyperliquid_taker_fee_bps = "0"'),
+                     (r"^confirm_ms = .*", "confirm_ms = 0"), (r"^funding_guard = .*", "funding_guard = false"),
+                     (r"^\[taker\.arb\.entry_gate\]\nenabled = true", "[taker.arb.entry_gate]\nenabled = false")):
+        toml, found = re.subn(old, new, toml, flags=re.M)
+        assert found, old
+    unit, home = f"xemm-paper-{int(time.time())}", "/root/xemm-paper"
+    ssh(f"rm -rf {home} && mkdir -p {home}/runs && ln -s /root/xemm/LIGHTER_ASTER_BOT/signers {home}/ && cat > {home}/bot.toml"
+        f" && systemd-run -q --collect --unit {unit} -p WorkingDirectory={home} -p MemoryMax=300M -p Nice=10 -p KillSignal=SIGINT"
+        f" -p TimeoutStopSec=90 -p RuntimeMaxSec={minutes * 60 + 300} /root/xemm/LIGHTER_ASTER_BOT/target/release/lighter_aster_bot"
+        f" run --market {market} --mode dry-run", stdin=toml.encode())
+    try:
+        for _ in range(minutes * 3):
+            time.sleep(20)
+            log = ssh(f"journalctl -u {unit} -o cat --no-pager | grep -aE 'ERROR|trade report' | head -3; systemctl is-active {unit}; true",
+                      capture=True).stdout
+            if "ERROR" in log or not log.strip().endswith("\nactive") and log.strip() != "active":
+                sys.exit(f"paper trade of {market} FAILED:\n{log}")
+            if "trade report" in log:
+                ssh(f"line=$({fingerprint(market)}); echo \"$line\" >> {REMOTE}/runs/paper_ok")
+                print(f"paper trade of {market} complete:\n{log}")
+                return
+        sys.exit(f"no paper trade of {market} in {minutes} min: not proven, not allowed live")
+    finally:
+        ssh(f"systemctl stop {unit}; rm -rf {home}")
+
+
 def live_active():
     return ssh(f"systemctl is-active {LIVE}; true", capture=True).stdout.strip() == "active"
 
 
 def switch(coin):
-    """Moves the live bot to `coin`: stops it, closes its pair at market (reduce-only, checked flat),
-    sets the coin to 1x cross on both venues and starts on it. Any failure ends it there, the bot
-    stopped; the same command run again goes on, `live start` goes back to the old market."""
+    """Moves the live bot to `coin`: a paper trade of it (the live bot runs on), then stops it, sets the coin to 1x cross on both venues and checks that
+    its orders can be signed, closes the old pair at market (reduce-only, checked flat) and starts. A
+    coin refused at the first step puts the bot back on the old one. A later failure leaves it stopped;
+    the same command run again goes on, `live start` goes back to the old market."""
     global LIVE_MARKET
     old, new = LIVE_MARKET, f"{coin}-LH"
     if new == old or not re.fullmatch("[A-Z0-9]+", coin):
         sys.exit(f"live switch: {coin!r} is the live coin or not a coin's name")
+    paper_trade(new)
     toml = ROOT / "LIGHTER_ASTER_BOT" / "bot.toml"
     toml.write_text(with_market(toml.read_text(encoding="utf-8"), new), encoding="utf-8", newline="\n")
     ssh(f"cat > {REMOTE}/bot.toml", stdin=toml.read_bytes())
@@ -370,14 +412,20 @@ def switch(coin):
     live("stop")
     if live_active():
         sys.exit("live switch: the live bot is still up; nothing closed")
+    closing = False
     try:
-        for step in (f"close --market {old}", f"probe set-leverage --market {coin}"):
+        for step in (f"probe set-leverage --market {coin}", f"close --market {old}"):
             print(f"== {step}", flush=True)
+            closing = step.startswith("close")
             # Its own unit: a dropped ssh does not cut a close in half.
             ssh(f"systemd-run -q --wait --collect --unit {LIVE}-switch -p WorkingDirectory=/root/xemm/LIGHTER_ASTER_BOT"
                 f" /root/xemm/LIGHTER_ASTER_BOT/target/release/lighter_aster_bot {step} --i-understand-live; rc=$?;"
                 f" journalctl -u {LIVE}-switch --since -10min -o cat --no-pager | tail -25; exit $rc")
     except subprocess.SubprocessError:
+        if not closing:
+            print(f"== live switch: {coin} refused, nothing closed; back on {old}", flush=True)
+            live("start")
+            raise
         print(f"== live switch FAILED: the live bot is STOPPED and {old} may still be open. Read the lines above, then run"
               f" the switch again, or `python vps.py live start` to go back to {old}.", flush=True)
         raise
@@ -741,6 +789,8 @@ def main():
         dry_runs(sys.argv[2] if len(sys.argv) > 2 else "", [m.upper() for m in sys.argv[3:]])
     elif cmd == "tape" and sys.argv[2:] in (["start"], ["stop"]):
         ssh(f"systemctl {'enable' if sys.argv[2] == 'start' else 'disable'} -q --now {RECORDER}; systemctl is-active {RECORDER}; true")
+    elif cmd == "paper":
+        paper_trade(sys.argv[2].upper())
     elif cmd == "screener":
         screener()
     elif cmd == "live":

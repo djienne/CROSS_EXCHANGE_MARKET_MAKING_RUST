@@ -62,7 +62,7 @@ class ScoreTests(unittest.TestCase):
 
 
 class SwitchTests(unittest.TestCase):
-    """`vps.switch` against a fake ssh: the order of its steps, and that a failure starts nothing."""
+    """`vps.switch` against a fake ssh: the order of its steps, and that a failure never starts the new coin."""
 
     def switch(self, fail: str = "", still_up: bool = False):
         sent = []
@@ -71,7 +71,7 @@ class SwitchTests(unittest.TestCase):
             sent.append(cmd)
             if fail and fail in cmd:
                 raise subprocess.CalledProcessError(1, ["ssh", cmd])
-            return mock.Mock(stdout="active\n" if still_up else "inactive\n")
+            return mock.Mock(stdout="0\n" if "paper_ok" in cmd else "active\n" if still_up else "inactive\n")
 
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             root = Path(tmp)
@@ -79,7 +79,8 @@ class SwitchTests(unittest.TestCase):
             toml = root / "LIGHTER_ASTER_BOT" / "bot.toml"
             toml.write_text((ROOT / "LIGHTER_ASTER_BOT" / "bot.toml").read_text(encoding="utf-8"), encoding="utf-8")
             env = {"VPS_HOST": "root@host"}
-            with mock.patch.multiple(vps, ssh=ssh, ROOT=root, ENV_FILE=root / "vps.env", ENV=env, LIVE_MARKET="CASHCAT-LH"):
+            with mock.patch.multiple(vps, ssh=ssh, ROOT=root, ENV_FILE=root / "vps.env", ENV=env, LIVE_MARKET="CASHCAT-LH",
+                                     paper_trade=lambda market: sent.append(f"paper {market}")):
                 try:
                     vps.switch("STRK")
                     error = None
@@ -87,6 +88,7 @@ class SwitchTests(unittest.TestCase):
                     error = e
                 saved = (root / "vps.env").read_text() if (root / "vps.env").exists() else None
             steps = [name for cmd in sent for name, mark in (
+                ("paper", "paper STRK-LH"),
                 ("config", "/bot.toml"), ("stop", "systemctl stop xemm-live"), ("close", "close --market CASHCAT-LH --i-understand-live"),
                 ("leverage", "probe set-leverage --market STRK --i-understand-live"), ("start", "systemctl start xemm-live"),
                 ("recorded", "--always CASHCAT,HYPE,STRK")) if mark in cmd]
@@ -96,21 +98,50 @@ class SwitchTests(unittest.TestCase):
     def test_it_stops_closes_sets_1x_then_starts_on_the_new_coin(self) -> None:
         steps, saved, error, unit, toml = self.switch()
         self.assertIsNone(error)
-        self.assertEqual(steps, ["config", "stop", "close", "leverage", "recorded", "start"])
+        self.assertEqual(steps, ["paper", "config", "stop", "leverage", "close", "recorded", "start"])
         self.assertEqual(saved, "VPS_HOST=root@host\nLIVE_MARKET=STRK-LH\n")
         self.assertIn("run --market STRK-LH --mode live", unit)
         self.assertEqual(toml.count('market_id = "STRK-LH"'), 1)
 
-    def test_a_failure_starts_nothing_and_keeps_the_old_market(self) -> None:
-        for fail, steps in (("systemctl stop", ["config", "stop"]), ("close --market", ["config", "stop", "close"]),
-                            ("set-leverage", ["config", "stop", "close", "leverage"])):
+    def test_a_failure_never_trades_the_new_coin(self) -> None:
+        # A coin refused before the close: the bot goes back on the old one.
+        for fail, steps in (("systemctl stop", ["paper", "config", "stop"]), ("close --market", ["paper", "config", "stop", "leverage", "close"]),
+                            ("set-leverage", ["paper", "config", "stop", "leverage", "start"])):
             with self.subTest(fail):
                 done, saved, error, *_ = self.switch(fail)
                 self.assertEqual((done, saved), (steps, None))
                 self.assertIsNotNone(error)
+                self.assertNotIn("STRK-LH", self.switch(fail)[3])
         done, saved, error, *_ = self.switch(still_up=True)
-        self.assertEqual((done, saved), (["config", "stop"], None), "a bot still up: nothing closed")
+        self.assertEqual((done, saved), (["paper", "config", "stop"], None), "a bot still up: nothing closed")
         self.assertIsInstance(error, SystemExit)
+
+    def test_only_a_complete_paper_trade_without_error_opens_the_live_bot(self) -> None:
+        def run(log):
+            sent = []
+
+            def ssh(cmd, stdin=None, capture=False):
+                sent.append(cmd)
+                return mock.Mock(stdout=log)
+
+            with mock.patch.multiple(vps, ssh=ssh), mock.patch.object(vps.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    vps.paper_trade("XTEN-LH", minutes=1)
+                except SystemExit:
+                    pass
+            self.assertIn("systemctl stop xemm-paper", sent[-1])
+            return any(">> " in cmd and "paper_ok" in cmd for cmd in sent)
+
+        self.assertTrue(run("INFO trade report count=1\nactive\n"))
+        for log in ("active\n", "ERROR arb execution failed\nINFO trade report count=1\nactive\n", "inactive\n"):
+            with self.subTest(log):
+                self.assertFalse(run(log))
+
+    def test_live_start_refuses_what_made_no_paper_trade(self) -> None:
+        sent = []
+        with mock.patch.multiple(vps, ssh=lambda cmd, **_: sent.append(cmd) or mock.Mock(stdout="3\n")), self.assertRaises(SystemExit):
+            vps.live("start")
+        self.assertEqual(len(sent), 1, "nothing started")
 
 
 if __name__ == "__main__":

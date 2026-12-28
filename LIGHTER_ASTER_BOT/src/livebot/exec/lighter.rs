@@ -808,6 +808,13 @@ impl LighterExchange {
         )
     }
 
+    /// Signs an order that is never sent: a market the signer library refuses must stop the bot
+    /// here, not once the other leg is filled (XTEN, 2026-12-28: three times).
+    pub(crate) fn check_orders_sign(&self, market: &MarketId) -> Result<()> {
+        let plan = self.build_ioc_limit_plan(market, Side::Buy, Decimal::ONE, Decimal::ONE_HUNDRED, 1, false)?;
+        self.sign_order_plan(&plan, 1).map(drop).with_context(|| format!("no Lighter order can be signed for {}", market.0))
+    }
+
     /// Sets `market` to 1x cross. For a command alone on the key: a refusal leaves its nonce unrepaired.
     pub(crate) async fn set_1x_cross(&self, market: &MarketId) -> Result<()> {
         let tx = self.signer.sign_1x_cross(self.wire(market)?.market_index, self.nonce.next(), self.api_key_index)?;
