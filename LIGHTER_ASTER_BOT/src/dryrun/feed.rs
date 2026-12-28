@@ -770,7 +770,7 @@ async fn hyperliquid_session(url: &str, subscriptions: &[Value], on: &mut impl F
     let (mut write, mut read) = ws.split();
     for subscription in subscriptions {
         let subscribe = json!({"method": "subscribe", "subscription": subscription});
-        crate::connectors::send_guarded(&mut write, Message::Text(subscribe.to_string())).await?;
+        crate::connectors::send_guarded(&mut write, Message::Text(subscribe.to_string().into())).await?;
     }
     let mut ping = tokio::time::interval(HYPERLIQUID_PING);
     let mut deadline = tokio::time::Instant::now() + UPSTREAM_IDLE;
@@ -1052,11 +1052,11 @@ pub(crate) mod tests {
                 ws.next().await;
             }
             for text in before {
-                ws.send(Message::Text(text)).await.unwrap();
+                ws.send(Message::Text(text.into())).await.unwrap();
             }
             let _ = go.await;
             for text in after {
-                ws.send(Message::Text(text)).await.unwrap();
+                ws.send(Message::Text(text.into())).await.unwrap();
             }
             while ws.next().await.is_some() {}
         });

@@ -84,7 +84,7 @@ async fn stream_once(url: &str, coin: &str, tap: &Tap) -> Result<()> {
     let buckets = [4, 3].map(|digits| serde_json::json!({"type": "l2Book", "coin": coin, "fast": true, "nSigFigs": digits}));
     for subscription in subscriptions(coin).into_iter().chain(buckets) {
         let subscribe = serde_json::json!({"method": "subscribe", "subscription": subscription});
-        super::send_guarded(&mut write, Message::Text(subscribe.to_string())).await?;
+        super::send_guarded(&mut write, Message::Text(subscribe.to_string().into())).await?;
     }
     let mut buckets = Buckets::default();
     let mut ping = interval(PING_EVERY);

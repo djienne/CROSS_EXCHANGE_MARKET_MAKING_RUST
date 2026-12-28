@@ -246,7 +246,7 @@ impl TxWebSocket {
         {
             // The pinger/reader hold this only for bounded writes.
             let result = timeout(WRITE_TIMEOUT, async {
-                conn.write.lock().await.send(Message::Text(frame)).await
+                conn.write.lock().await.send(Message::Text(frame.into())).await
             }).await;
             if !matches!(result, Ok(Ok(()))) {
                 conn.alive.store(false, Ordering::Release);
@@ -330,7 +330,7 @@ async fn ping_loop(write: Arc<Mutex<WsSink>>, alive: Arc<AtomicBool>, reconnect:
     while alive.load(Ordering::Acquire) {
         tick.tick().await;
         let result = timeout(WRITE_TIMEOUT, async {
-            write.lock().await.send(Message::Ping(Vec::new())).await
+            write.lock().await.send(Message::Ping(Default::default())).await
         }).await;
         if !matches!(result, Ok(Ok(()))) {
             alive.store(false, Ordering::Release);

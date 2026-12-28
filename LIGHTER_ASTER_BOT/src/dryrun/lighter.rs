@@ -421,7 +421,7 @@ impl Lighter {
     /// One `/stream` connection: public books, account channels and transactions.
     async fn stream(&self, lane: u64, mut ws: WebSocketStream<TcpStream>) {
         let session = hex::encode(&keccak256(format!("session {lane} {}", wall_us()).as_bytes())[..16]);
-        if ws.send(Message::Text(json!({"session_id": session, "type": "connected"}).to_string())).await.is_err() {
+        if ws.send(Message::Text(json!({"session_id": session, "type": "connected"}).to_string().into())).await.is_err() {
             return;
         }
         let mut follower = self.venues.follower(Venue::Lighter, lane, false);
@@ -453,7 +453,7 @@ impl Lighter {
                 Some(answer) = answers.recv() => vec![answer],
             };
             for text in out {
-                if ws.send(Message::Text(text)).await.is_err() {
+                if ws.send(Message::Text(text.into())).await.is_err() {
                     return;
                 }
             }

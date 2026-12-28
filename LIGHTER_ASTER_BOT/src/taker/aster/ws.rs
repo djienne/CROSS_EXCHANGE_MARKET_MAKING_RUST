@@ -156,7 +156,7 @@ async fn depth_session(
                 return Ok(());
             }
             _ = ping_tick.tick() => {
-                match tokio::time::timeout(WRITE_TIMEOUT, write.send(Message::Ping(Vec::new()))).await {
+                match tokio::time::timeout(WRITE_TIMEOUT, write.send(Message::Ping(Default::default()))).await {
                     Ok(Ok(())) => {}
                     _ => anyhow::bail!("Aster depth keepalive ping failed/wedged: symbol={symbol}"),
                 }

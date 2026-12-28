@@ -246,7 +246,7 @@ async fn connect_and_read(
         tokio::select! {
             _ = shutdown.cancelled() => return Ok(false),
             _ = ws_ping.tick() => {
-                crate::connectors::send_guarded(&mut write, Message::Ping(Vec::new())).await?;
+                crate::connectors::send_guarded(&mut write, Message::Ping(Default::default())).await?;
             }
             _ = idle_check.tick() => {
                 if last_frame.elapsed() >= USER_WS_IDLE_TIMEOUT {

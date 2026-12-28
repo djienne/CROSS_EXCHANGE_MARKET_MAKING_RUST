@@ -496,7 +496,7 @@ impl Aster {
                 },
                 frame = follower.next() => match frame {
                     Some(text) => {
-                        if ws.send(Message::Text(text.to_string())).await.is_err() {
+                        if ws.send(Message::Text(text.to_string().into())).await.is_err() {
                             return;
                         }
                     }
@@ -526,7 +526,7 @@ impl Aster {
                 event = events.recv() => match event {
                     Ok(event) => {
                         if let Some(frame) = order_update(&event) {
-                            if ws.send(Message::Text(frame)).await.is_err() {
+                            if ws.send(Message::Text(frame.into())).await.is_err() {
                                 return;
                             }
                         }
@@ -540,7 +540,7 @@ impl Aster {
                 _ = check.tick() => {
                     if !self.listen_key_live(key) {
                         let expired = json!({"e": "listenKeyExpired", "E": wall_us() / 1_000, "listenKey": key});
-                        let _ = ws.send(Message::Text(expired.to_string())).await;
+                        let _ = ws.send(Message::Text(expired.to_string().into())).await;
                         let _ = ws.close(None).await;
                         return;
                     }

@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 arrayvec = "0.7"
 tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = { version = "0.21", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -29,7 +29,9 @@ rust_decimal = { version = "1", features = ["serde-str"] }
 rust_decimal_macros = "1"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 uuid = { version = "1", features = ["v4"] }
-reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
+# Not 0.13: it trusts the system's root certificates, not the bundled ones, and builds a second TLS
+# provider. HTTP/2 is an option since 0.12; 0.11 always had it.
+reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"

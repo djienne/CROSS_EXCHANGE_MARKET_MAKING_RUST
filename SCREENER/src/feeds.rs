@@ -80,12 +80,12 @@ async fn session(url: &str, subscribe: &[String], on: &mut impl FnMut(Wire<'_>))
                 None => return Ok(()),
             },
             _ = pace.tick(), if next.is_some() => {
-                send(&mut write, Message::Text(next.unwrap().clone())).await?;
+                send(&mut write, Message::Text(next.unwrap().clone().into())).await?;
                 next = pending.next();
                 continue;
             }
             _ = ping.tick() => {
-                let ping = if url == HYPERLIQUID_WS || url == hyperliquid_ws() { Message::Text(r#"{"method":"ping"}"#.into()) } else { Message::Ping(Vec::new()) };
+                let ping = if url == HYPERLIQUID_WS || url == hyperliquid_ws() { Message::Text(r#"{"method":"ping"}"#.into()) } else { Message::Ping(Default::default()) };
                 send(&mut write, ping).await?;
                 continue;
             }

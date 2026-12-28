@@ -197,7 +197,7 @@ where
         if let Some(auth) = opts.channel_auths.get(ch) {
             sub["auth"] = Value::String(auth.clone());
         }
-        crate::connectors::send_guarded(&mut write, Message::Text(sub.to_string())).await?;
+        crate::connectors::send_guarded(&mut write, Message::Text(sub.to_string().into())).await?;
     }
     tracing::info!("{} subscribed to {:?}", opts.label, opts.channels);
 
@@ -243,7 +243,7 @@ where
                 // Guarded: a wedged TCP write side otherwise blocks the reader task
                 // inline, making this very watchdog (and the gap-resync Notify)
                 // unreachable until the OS gives up on the socket.
-                if crate::connectors::send_guarded(&mut write, Message::Ping(Vec::new()))
+                if crate::connectors::send_guarded(&mut write, Message::Ping(Default::default()))
                     .await
                     .is_err()
                 {
@@ -274,7 +274,7 @@ where
                         // (normal reconnect path) instead of wedging the reader.
                         if crate::connectors::send_guarded(
                             &mut write,
-                            Message::Text(r#"{"type":"pong"}"#.to_string()),
+                            Message::Text(r#"{"type":"pong"}"#.into()),
                         )
                         .await
                         .is_err()
@@ -392,7 +392,7 @@ mod tests {
             let mut ws = accept_async(stream).await.unwrap();
             let _sub = ws.next().await.unwrap().unwrap();
             loop {
-                ws.send(Message::Pong(Vec::new())).await.unwrap();
+                ws.send(Message::Pong(Default::default())).await.unwrap();
                 sleep(Duration::from_millis(40)).await;
             }
         });
@@ -446,7 +446,7 @@ mod tests {
             let mut ws = accept_async(stream).await.unwrap();
             let _sub = ws.next().await.unwrap().unwrap();
             for n in 0..4 {
-                ws.send(Message::Text(format!(r#"{{"type":"update","n":{n}}}"#)))
+                ws.send(Message::Text(format!(r#"{{"type":"update","n":{n}}}"#).into()))
                     .await
                     .unwrap();
                 sleep(Duration::from_millis(60)).await;
