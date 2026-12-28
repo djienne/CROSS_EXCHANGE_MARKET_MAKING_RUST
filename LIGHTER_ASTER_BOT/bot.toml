@@ -134,6 +134,17 @@ confirm_ms = 500
 # 7 trades of 72 recorded that followed such a move netted -10.4 bps on average (10-27 to 11-08).
 max_prior_move_bps = "40"
 
+# Live since 2026-12-28 in place of CASHCAT-LH, whose settings it has. Replayed on 23 recorded days
+# (11-23 to 12-20), funding included: $0.68 a day, $0.28 with twice the latency and without the 3 best days.
+[[taker.markets]]
+market_id = "XTEN-LH"
+first_venue = "lighter"
+lighter_symbol = "XTEN"
+hedge_venue = "hyperliquid"
+desired_notional = "20"
+confirm_ms = 500
+max_prior_move_bps = "40"
+
 [maker.edge]
 # The required quoted edge is 14 + 1.5 + 2 + 1 = 18.5 bps above configured
 # fees. This is an admission estimate; realized outcomes depend on fills and

@@ -68,7 +68,7 @@ The reports need Python 3.
 
 The four dry runs (`HYPE`, `HYPE-HL`, `HYPE-LH`, `CASHCAT-LH`) and the recorder of HYPE's public
 feeds for backtests, both on demand since 2026-12-27, and the pair screener's collector run only on the Tokyo VPS ([VPS.md](VPS.md)),
-and the live bot (`CASHCAT-LH`) runs there in its own unit, `xemm-live` (`python vps.py live`).
+and the live bot (`XTEN-LH` since 2026-12-28, `CASHCAT-LH` before) runs there in its own unit, `xemm-live` (`python vps.py live`).
 `python vps.py pull` copies their files home daily, to `LIGHTER_ASTER_BOT/runs/tokyo/` (the live
 bot's; the dry runs' in `dry-run/` there), `LIGHTER_ASTER_BOT/data-tokyo/HYPE/` and
 `SCREENER/data-tokyo/`.
@@ -83,7 +83,7 @@ Run them from the repository root.
 
 - By default they read this PC's live records in `LIGHTER_ASTER_BOT/runs/`; `trade_history.py`
   keeps its database in the root `runs/`. The VPS live bot's copy is `LIGHTER_ASTER_BOT/runs/tokyo/`
-  (`--market CASHCAT-LH --runs LIGHTER_ASTER_BOT/runs/tokyo`; `trade_history.py` keeps that
+  (`--market XTEN-LH --runs LIGHTER_ASTER_BOT/runs/tokyo`; `trade_history.py` keeps that
   database there), its window ending at the copy's time like the dry runs'.
 - With `--dry-run` they read only the Tokyo copy, `LIGHTER_ASTER_BOT/runs/tokyo/dry-run/`
   (`--runs LIGHTER_ASTER_BOT/runs/dry-run` for this PC's). Without `--since` they count from the
