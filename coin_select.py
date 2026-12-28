@@ -8,10 +8,10 @@
 with the live bot's rules (SCREENER/screener.toml), the public hourly funding of what it held
 is added, and a coin scores its mean $/day without its best day. ALERT: the same coin leads two days
 running by over EDGE_USD_DAY what the live coin made, on paper or for real, and zero. Every review is
-one line of LOG. Nothing is traded, unless vps.env holds AUTO_SWITCH=1: an alert then runs `vps.py live
-switch`, if the live bot is up and has kept its coin for DAYS days.
+one line of LOG. Nothing is traded, unless vps.env holds AUTO_SWITCH=1 (user, since 2026-12-28): an alert
+then runs `vps.py live switch`, if the live bot is up and has kept its coin for DAYS days.
 
-Why shadow only: over 27 days (2026-11-29 to 12-25) one thin coin (XTEN) made nearly all of what any
+What to expect of it: over 27 days (2026-11-29 to 12-25) one thin coin (XTEN) made nearly all of what any
 switching rule gained; without it, switching did not beat staying. How close the paper comes to real
 trades: SCREENER/README.md.
 """

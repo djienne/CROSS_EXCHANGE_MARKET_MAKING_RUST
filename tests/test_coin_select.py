@@ -40,6 +40,26 @@ class ScoreTests(unittest.TestCase):
         self.assertFalse(verdict(row("2026-12-26", {"LIT": 0.21}, actual=0.07)), "the live coin's real result counts too")
         self.assertFalse(verdict(row("2026-12-26", {"LIT": 0.14}, paper=None, actual=-0.5)), "a losing live coin sets the bar at zero")
 
+    def test_an_alert_moves_the_live_bot_only_if_allowed_up_and_a_week_on_its_coin(self) -> None:
+        def moved_to(allowed="1", up=True, days_kept=7, lead=0.9):
+            row = lambda d: {"day": f"2027-01-{d:02}", "live": "XTEN" if d > 10 - days_kept else "CASHCAT",
+                             "live_paper": 0.1, "live_actual": 0.1, "top": {"LIT": lead}, "ahead": True, "alert": False}
+            with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                data = Path(tmp) / "SCREENER" / "data-tokyo"
+                data.mkdir(parents=True)
+                (data / "2027-01-10T000000Z.screen.zst").touch()
+                log = Path(tmp) / "coin_select.jsonl"
+                log.write_text("".join(coin_select.json.dumps(row(d)) + "\n" for d in range(1, 10)))
+                with mock.patch.multiple(coin_select, LOG=log, review=lambda day: row(10)), mock.patch.object(sys, "argv", ["coin_select.py"]), \
+                        mock.patch.multiple(vps, ROOT=Path(tmp), ENV={"AUTO_SWITCH": allowed}, live_active=lambda: up, switch=mock.DEFAULT) as fake:
+                    coin_select.main()
+            return [call.args[0] for call in fake["switch"].call_args_list]
+
+        self.assertEqual(moved_to(), ["LIT"])
+        for case in ({"allowed": ""}, {"up": False}, {"days_kept": 6}, {"lead": 0.2}):
+            with self.subTest(case):
+                self.assertEqual(moved_to(**case), [])
+
 
 class SwitchTests(unittest.TestCase):
     """`vps.switch` against a fake ssh: the order of its steps, and that a failure starts nothing."""
