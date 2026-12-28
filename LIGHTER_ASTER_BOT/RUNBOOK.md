@@ -111,7 +111,7 @@ docker logs -f bot-hype
 ```
 
 On the Tokyo VPS, the `xemm-live` systemd unit runs it natively (`python vps.py live start|stop`,
-[VPS.md](../VPS.md)).
+[VPS.md](../VPS.md)); it starts again after a reboot, with checks ([Reboot](../VPS.md#reboot)).
 
 The bot logs to stdout only; `runs/` holds its journals, ledgers, latches and state. The
 stopped container keeps its log for review; `docker rm bot-hype` before the next start.

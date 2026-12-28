@@ -8,7 +8,7 @@
 | Toolchain | None needed: since 2026-12-05 `vps.py` builds the binaries on the Windows box, in an Ubuntu 22.04 + Rust 1.92 container, and uploads them. rustup, Rust 1.92 and build-essential are still installed; no Docker |
 | Code | `/root/xemm/LIGHTER_ASTER_BOT` (git-tracked files only), plus `lighter.env` and `hyperliquid.env` at mode 600 once `vps.py live creds` sent them |
 | Services | `xemm-dryrun`, `xemm-dryrun-hl`, `xemm-dryrun-lh`, `xemm-dryrun-cashcat-lh` (systemd): `run --market HYPE` / `HYPE-HL` / `HYPE-LH` / `CASHCAT-LH` `--mode dry-run --ack-breaker` (Aster-Lighter, Aster-Hyperliquid, Lighter-Hyperliquid twice), 512 MB cap each, SIGINT stop; their simulated venues take free ports (`[dry_run]` ports 0). Off since 2026-12-27 (user), on demand: `vps.py dryrun start` |
-| Live | `xemm-live`: `run --market XTEN-LH --mode live` since 2026-12-28, `CASHCAT-LH` before (the market `live switch` last set: `LIVE_MARKET` in `vps.env`), REAL orders. Only `vps.py live start` starts it, never `sync` or a boot; a halt leaves it stopped. 512 MB cap, SIGINT stop (460 s), niced above the rest |
+| Live | `xemm-live`: `run --market XTEN-LH --mode live` since 2026-12-28, `CASHCAT-LH` before (the market `live switch` last set: `LIVE_MARKET` in `vps.env`), REAL orders. `vps.py live start` starts it, never `sync`; a halt, a crash or `live stop` leaves it stopped. Since 2026-12-28 (user) it starts again after a reboot if it was running, with the checks under [Reboot](#reboot). 512 MB cap, SIGINT stop (460 s), niced above the rest |
 | Output | `/root/xemm/LIGHTER_ASTER_BOT/runs/dry-run/` and the live bot's `runs/`, copied daily to `LIGHTER_ASTER_BOT/runs/tokyo/` (`dry-run/` there is the reports' `--dry-run` default) |
 | Collectors | `xemm-screener` (`screener collect`, 400 MB cap) → `SCREENER/data/`, enabled at boot; `xemm-recorder` (`record --market HYPE`, 256 MB cap) → `LIGHTER_ASTER_BOT/data/HYPE/`, off since 2026-12-27 (user), on demand: `vps.py tape start` then `stop`; both niced below the dry run |
 
@@ -84,6 +84,22 @@ it: 8 minutes at load 2.7 and into swap for a two-line change, on the CPU the li
 The Windows box's WSL Ubuntu is 24.04; a binary built there needs a newer glibc than the VPS's 2.35.
 The VPS's old build trees were deleted on 2026-12-05 (0.87 GB); each `target/release/` there now
 holds only the binary its units run.
+
+## Reboot
+
+`xemm-live` starts again by itself after a reboot if it was running when the server went down (user
+decision, 2026-12-28; before, only `live start` started it). `/usr/local/sbin/xemm-live-guard`, written
+by `live start`, runs before every start and refuses unless:
+
+- this coin, binary and signer are in `runs/paper_ok` (their paper trade). After a `sync` with a new
+  binary, a reboot therefore leaves the live bot stopped until `vps.py paper <MARKET>`, then `live start`;
+- the clock is synced and its last measured offset is under 10 ms (it is over 1 s off at boot); it waits
+  up to 5 min.
+
+The bot itself refuses to start on a breaker or an unclean session (RUNBOOK, "Halts and recovery"), such
+as after a power cut. Any stop but the server's own shutdown (`live stop`, a halt, a crash, a refused
+start) disables the start at boot until the next `live start`. `systemctl disable xemm-live` turns it off
+without stopping the bot. After a reboot, run `python VPS\check.py` from the parent workspace.
 
 ## Coin review and `live switch`
 

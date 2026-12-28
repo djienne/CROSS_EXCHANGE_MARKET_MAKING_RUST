@@ -112,8 +112,11 @@ CPUWeight=20
 WantedBy=multi-user.target
 """
 
-# The live bot: sync never starts or restarts it, and a halt or a reboot leaves it stopped until
-# `live start`, after review. Above the dry runs and collectors: its timing is real money.
+# The live bot: sync never starts or restarts it, and a halt, a crash or `live stop` leaves it stopped
+# until `live start`, after review. Since 2026-12-28 (user) a reboot starts it again if it was running:
+# live_guard() lets it only with a right clock and a paper trade of this coin and binary, and any stop
+# but the server's own shutdown ends the start at boot (a refused start too). The bot itself refuses to
+# start on a breaker or an unclean session. Above the dry runs and collectors: its timing is real money.
 LIVE, LIVE_MARKET = "xemm-live", ENV.get("LIVE_MARKET", "CASHCAT-LH")
 LIVE_UNIT = """[Unit]
 Description=XEMM {market} LIVE (real orders)
@@ -122,12 +125,18 @@ Wants=network-online.target
 
 [Service]
 WorkingDirectory=/root/xemm/LIGHTER_ASTER_BOT
+ExecStartPre=/usr/local/sbin/xemm-live-guard start {market}
 ExecStart=/root/xemm/LIGHTER_ASTER_BOT/target/release/lighter_aster_bot run --market {market} --mode live{flags}
+ExecStopPost=/usr/local/sbin/xemm-live-guard stopped %n
 Restart=no
 KillSignal=SIGINT
+TimeoutStartSec=400
 TimeoutStopSec=460
 MemoryMax=512M
 Nice=-5
+
+[Install]
+WantedBy=multi-user.target
 """
 
 RECORDER_UNIT = """[Unit]
@@ -340,7 +349,9 @@ def live(action, flags=""):
         # First, so the coin about to trade is recorded even if the start fails.
         ssh(f"{screener_unit()} || {{ systemctl daemon-reload; systemctl try-restart {SCREENER}; }}")
         try:
-            ssh(f"{unit(flags)} && if systemctl is-active -q {LIVE}; then echo already running; else systemctl start {LIVE}; fi"
+            # Enabled before the start: live_guard() disables a start that fails.
+            ssh(f"cat > /usr/local/sbin/{LIVE}-guard <<'EOF'\n{live_guard()}EOF\nchmod 755 /usr/local/sbin/{LIVE}-guard\n"
+                f"{unit(flags)} && systemctl enable -q {LIVE} && if systemctl is-active -q {LIVE}; then echo already running; else systemctl start {LIVE}; fi"
                 f" && sleep 5 && systemctl --no-pager status {LIVE} | head -5")
         finally:
             # The flags are this start's: left in the unit, a later plain `systemctl start` would
@@ -348,7 +359,7 @@ def live(action, flags=""):
             if flags:
                 ssh(unit(""))
     elif action == "stop":
-        ssh(f"systemctl stop {LIVE}; systemctl --no-pager status {LIVE} | head -3")
+        ssh(f"systemctl stop {LIVE}; systemctl disable -q {LIVE}; systemctl --no-pager status {LIVE} | head -3")
     elif action == "logs":
         ssh(f"journalctl -u {LIVE} --no-pager -n 100")
     else:
@@ -358,6 +369,30 @@ def live(action, flags=""):
 def fingerprint(market):
     """Shell: one line for `market` and the exact bot and Lighter signer the live bot would run."""
     return f"cd {REMOTE} && {{ sha256sum target/release/lighter_aster_bot signers/*linux-amd64.so; echo {market}; }} | sha256sum"
+
+
+def live_guard():
+    """The live unit's own checks (sh): `start MARKET` before every start, at boot too; `stopped UNIT` after every stop."""
+    return f"""#!/bin/sh
+# Written by vps.py `live start`.
+HOME=/root
+case $1 in
+start)
+    grep -qsxF "$({fingerprint('"$2"')})" {REMOTE}/runs/paper_ok || {{ echo "refused: no paper trade of $2 with this binary and signer"; exit 1; }}
+    # The clock is over 1 s off at boot; its first correction can still leave it off by up to 0.4 s.
+    n=0
+    until [ "$(timedatectl show -p NTPSynchronized --value)" = yes ] &&
+          timedatectl timesync-status | grep -qE 'Offset: [+-]?([0-9.]+us|[0-9](\\.[0-9]+)?ms)$'; do
+        n=$((n + 1))
+        [ $n -le 60 ] || {{ echo "refused: the clock is not within 10 ms after 5 min"; exit 1; }}
+        sleep 5
+    done ;;
+stopped)
+    # Only the server's own shutdown keeps the start at boot; in doubt it goes.
+    [ "$(systemctl is-system-running)" = stopping ] || systemctl disable -q "$2" ;;
+*) exit 1 ;;
+esac
+"""
 
 
 def paper_trade(market, minutes=60):
