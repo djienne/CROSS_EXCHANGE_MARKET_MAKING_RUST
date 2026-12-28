@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import re
 import contextlib
 import io
 import subprocess
@@ -122,6 +123,8 @@ class SwitchTests(unittest.TestCase):
 
             def ssh(cmd, stdin=None, capture=False):
                 sent.append(cmd)
+                if stdin:  # The bot refuses two different Hyperliquid fees.
+                    self.assertEqual(set(re.findall(r"^hyperliquid_taker_fee_bps.*", stdin.decode(), re.M)), {'hyperliquid_taker_fee_bps = "0"'})
                 return mock.Mock(stdout=log)
 
             with mock.patch.multiple(vps, ssh=ssh), mock.patch.object(vps.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):

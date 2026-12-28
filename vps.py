@@ -365,7 +365,7 @@ def paper_trade(market, minutes=60):
     own and its entry rules opened so that it trades soon, fills both legs of a trade with no error first.
     On 2026-12-28 XTEN went live without it, and none of its Lighter orders could be signed."""
     toml = with_market((ROOT / "LIGHTER_ASTER_BOT" / "bot.toml").read_text(encoding="utf-8"), market)
-    for old, new in ((r"^margin_bps = .*", 'margin_bps = "0"'), (r"^hyperliquid_taker_fee_bps = .*", 'hyperliquid_taker_fee_bps = "0"'),
+    for old, new in ((r"^margin_bps = .*", 'margin_bps = "0"'), (r"^hyperliquid_taker_fee_bps *= .*", 'hyperliquid_taker_fee_bps = "0"'),
                      (r"^confirm_ms = .*", "confirm_ms = 0"), (r"^funding_guard = .*", "funding_guard = false"),
                      (r"^\[taker\.arb\.entry_gate\]\nenabled = true", "[taker.arb.entry_gate]\nenabled = false")):
         toml, found = re.subn(old, new, toml, flags=re.M)
@@ -378,7 +378,7 @@ def paper_trade(market, minutes=60):
     try:
         for _ in range(minutes * 3):
             time.sleep(20)
-            log = ssh(f"journalctl -u {unit} -o cat --no-pager | grep -aE 'ERROR|trade report' | head -3; systemctl is-active {unit}; true",
+            log = ssh(f"journalctl -u {unit} -o cat --no-pager | grep -aE 'ERROR|^Error:|trade report' | head -3; systemctl is-active {unit}; true",
                       capture=True).stdout
             if "ERROR" in log or not log.strip().endswith("\nactive") and log.strip() != "active":
                 sys.exit(f"paper trade of {market} FAILED:\n{log}")
@@ -388,7 +388,7 @@ def paper_trade(market, minutes=60):
                 return
         sys.exit(f"no paper trade of {market} in {minutes} min: not proven, not allowed live")
     finally:
-        ssh(f"systemctl stop {unit}; rm -rf {home}")
+        ssh(f"systemctl stop {unit} 2>/dev/null; rm -rf {home}")
 
 
 def live_active():
